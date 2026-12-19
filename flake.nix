@@ -26,6 +26,7 @@
               ./Cargo.toml
               ./Cargo.lock
               ./src
+              ./config.example.toml
             ];
           };
 
@@ -35,12 +36,22 @@
 
           nativeBuildInputs = with pkgs; [
             pkg-config
+            makeWrapper
           ];
 
           buildInputs = with pkgs; [
             libxkbcommon
             wayland
           ];
+
+          # wayland-backend and xkbcommon-dl load their shared libraries with
+          # dlopen, so Nix's RPATH fixup cannot find them on its own.
+          postFixup = ''
+            wrapProgram $out/bin/retushell \
+              --prefix LD_LIBRARY_PATH : ${
+                pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.libxkbcommon ]
+              }
+          '';
 
           meta = with pkgs.lib; {
             description = "A waybar-compatible sway status bar built with iced-layershell";
@@ -87,6 +98,7 @@
         {
           default = pkgs.mkShell {
             inputsFrom = [ retushell ];
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.libxkbcommon ];
             packages = with pkgs; [
               cargo
               rustc

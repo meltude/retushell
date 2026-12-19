@@ -1,11 +1,13 @@
 mod audio;
+mod compositor_integration;
+mod config;
 mod mpris;
-mod sway;
 mod system;
 mod tray;
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,40 +34,52 @@ use iced_layershell::reexport::{
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
 
-// Palette from palette.nix:
-//   bg = 101010, fg = B9B9B9, light = F7F7F7, dim = 525252
-const BG: Color = Color::from_rgb8(0x10, 0x10, 0x10);
-const FG: Color = Color::from_rgb8(0xB9, 0xB9, 0xB9);
-const LIGHT: Color = Color::from_rgb8(0xF7, 0xF7, 0xF7);
-const DIM: Color = Color::from_rgb8(0x52, 0x52, 0x52);
-
-const BAR_HEIGHT: u32 = 28;
-const FONT_SIZE: f32 = 13.0;
-const FONT_FAMILY: &str = "Mononoki Nerd Font Propo";
-const TOOLTIP_DELAY: Duration = Duration::from_millis(350);
+use config::{Config, ModuleId};
 
 fn main() -> iced_layershell::Result {
-    // Match waybar's optional output argument (e.g. `retushell DP-1`).
-    let output = std::env::args().nth(1);
+    let cli = match parse_args() {
+        Ok(Some(cli)) => cli,
+        Ok(None) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("retushell: {error}\n\n{}", usage());
+            std::process::exit(2);
+        }
+    };
+
+    let config = match config::load(cli.config.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("retushell: config error: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let output = cli.output.or_else(|| config.output.clone());
     let start_mode = match &output {
         Some(output) => StartMode::TargetScreen(output.clone()),
         None => StartMode::Active,
     };
     let app_output = output.clone();
+    let app_config = config.clone();
+
+    let font_family = config.font.family;
+    let font_size = config.font.size;
+    let bar_height = config.height;
+    let colors = config.colors;
 
     iced_layershell::disable_clipboard();
 
     let settings = Settings {
-        fonts: load_nerd_font(),
+        fonts: load_fonts(&config),
         default_font: Font {
-            family: iced::font::Family::Name(FONT_FAMILY),
+            family: iced::font::Family::Name(font_family),
             ..Font::default()
         },
-        default_text_size: Pixels(FONT_SIZE),
+        default_text_size: Pixels(font_size),
         antialiasing: true,
         layer_settings: LayerShellSettings {
-            size: Some((0, BAR_HEIGHT)),
-            exclusive_zone: BAR_HEIGHT as i32,
+            size: Some((0, bar_height)),
+            exclusive_zone: bar_height as i32,
             anchor: Anchor::Top | Anchor::Left | Anchor::Right,
             layer: Layer::Top,
             margin: (0, 0, 0, 0),
@@ -77,23 +91,86 @@ fn main() -> iced_layershell::Result {
     };
 
     daemon(
-        move || App::new(app_output.clone()),
+        move || App::new(app_output.clone(), app_config.clone()),
         "retushell",
         App::update,
         App::view,
     )
-    .style(|_state: &App, _theme: &Theme| iced::theme::Style {
-        background_color: BG,
-        text_color: FG,
+    .style(move |_state: &App, _theme: &Theme| iced::theme::Style {
+        background_color: colors.background,
+        text_color: colors.foreground,
     })
     .subscription(App::subscription)
     .settings(settings)
     .run()
 }
 
-fn load_nerd_font() -> Vec<Cow<'static, [u8]>> {
+struct Cli {
+    config: Option<PathBuf>,
+    output: Option<String>,
+}
+
+fn parse_args() -> Result<Option<Cli>, String> {
+    let mut config = None;
+    let mut output = None;
+    let mut args = std::env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(None);
+            }
+            "-c" | "--config" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| format!("{arg} requires a path"))?;
+                config = Some(PathBuf::from(path));
+            }
+            value if value.starts_with("--config=") => {
+                config = Some(PathBuf::from(&value["--config=".len()..]));
+            }
+            value if value.starts_with('-') => {
+                return Err(format!("unknown option `{value}`"));
+            }
+            value => {
+                if output.is_some() {
+                    return Err(format!("unexpected argument `{value}`"));
+                }
+                output = Some(value.to_string());
+            }
+        }
+    }
+
+    Ok(Some(Cli { config, output }))
+}
+
+fn usage() -> &'static str {
+    "Usage: retushell [OPTIONS] [OUTPUT]
+
+Options:
+  -c, --config <PATH>  Path to config.toml
+  -h, --help           Show this help
+
+Without --config, retushell reads $RETUSHELL_CONFIG, then
+$XDG_CONFIG_HOME/retushell/config.toml (~/.config/retushell/config.toml)."
+}
+
+fn load_fonts(config: &Config) -> Vec<Cow<'static, [u8]>> {
+    if let Some(path) = &config.font.path {
+        match std::fs::read(path) {
+            Ok(bytes) => return vec![Cow::Owned(bytes)],
+            Err(error) => {
+                eprintln!(
+                    "retushell: failed to load font {}: {error}; falling back to fontconfig",
+                    path.display()
+                );
+            }
+        }
+    }
+
     let output = Command::new("fc-match")
-        .args(["--format=%{file}", FONT_FAMILY])
+        .args(["--format=%{file}", config.font.family])
         .output();
     if let Ok(output) = output {
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -123,8 +200,9 @@ struct TooltipWindow {
 }
 
 struct App {
+    config: Config,
     bar_output: Option<String>,
-    workspaces: Vec<sway::Workspace>,
+    workspaces: Vec<compositor_integration::Workspace>,
     window_title: Option<String>,
     mode: String,
     language: String,
@@ -150,7 +228,7 @@ struct App {
 #[to_layer_message(multi)]
 #[derive(Debug, Clone)]
 enum Message {
-    Workspaces(Vec<sway::Workspace>),
+    Workspaces(Vec<compositor_integration::Workspace>),
     WindowTitle(Option<String>),
     Mode(String),
     Language(String),
@@ -179,9 +257,9 @@ enum Message {
 }
 
 impl App {
-    fn new(bar_output: Option<String>) -> Self {
+    fn new(bar_output: Option<String>, config: Config) -> Self {
         let (tx, rx) = unbounded();
-        sway::spawn_worker(tx.clone());
+        compositor_integration::spawn_worker(tx.clone());
         system::spawn_workers(tx.clone());
         audio::spawn_worker(tx.clone());
         mpris::spawn_worker(tx.clone());
@@ -190,6 +268,7 @@ impl App {
         drop(tx);
 
         Self {
+            config,
             bar_output,
             workspaces: Vec::new(),
             window_title: None,
@@ -237,7 +316,7 @@ impl App {
             Message::Tray(tray) => self.tray = tray,
             Message::WorkspaceClicked(name) => {
                 std::thread::spawn(move || {
-                    sway::run_command(&format!("workspace {name}"));
+                    compositor_integration::run_command(&format!("workspace {name}"));
                 });
             }
             Message::ClockToggle => self.clock_alt_mode = !self.clock_alt_mode,
@@ -334,11 +413,18 @@ impl App {
 
     fn schedule_tooltip(&self, kind: TooltipKind, generation: u64) -> Task<Message> {
         let sender = self.sender.clone();
+        let delay = Duration::from_millis(self.config.tooltip_delay_ms);
         std::thread::spawn(move || {
-            std::thread::sleep(TOOLTIP_DELAY);
+            std::thread::sleep(delay);
             let _ = sender.unbounded_send(Message::TooltipReady(kind, generation));
         });
         Task::none()
+    }
+
+    fn label(&self, value: impl Into<String>) -> Text<'static> {
+        text_widget(value.into())
+            .size(self.config.font.size)
+            .color(self.config.colors.foreground)
     }
 
     fn tooltip_lines(&self, kind: TooltipKind) -> Vec<String> {
@@ -360,16 +446,23 @@ impl App {
 
     fn tooltip_size(&self, kind: TooltipKind) -> (u32, u32) {
         match kind {
-            TooltipKind::Clock => (204, 190),
+            TooltipKind::Clock => {
+                let cell_width = (self.config.font.size * 2.0).max(26.0);
+                let width = (cell_width * 7.0).ceil() as u32 + 22;
+                let height = (self.config.font.size * 12.0 + 34.0).ceil() as u32;
+                (width, height)
+            }
             _ => {
                 let lines = self.tooltip_lines(kind);
                 let max_chars = lines
                     .iter()
                     .map(|line| line.chars().count())
                     .max()
-                    .unwrap_or(1) as u32;
-                let width = (max_chars * 8 + 44).max(48);
-                let height = lines.len() as u32 * 19 + 18;
+                    .unwrap_or(1);
+                let char_width = (self.config.font.size * 0.615).max(6.0);
+                let width = ((max_chars as f32 * char_width).ceil() as u32 + 44).max(48);
+                let line_height = (self.config.font.size * 1.46).ceil() as u32;
+                let height = lines.len() as u32 * line_height + 18;
                 (width, height)
             }
         }
@@ -398,7 +491,7 @@ impl App {
             .round()
             .clamp(4.0, max_left) as i32;
         // Sway places overlay layer surfaces below the top layer's exclusive
-        // zone (the 28px bar), so a 4px margin lands 4px below the bar.
+        // zone (the configured bar height), so a 4px margin lands 4px below it.
         let top = 4i32;
 
         let settings = NewLayerShellSettings {
@@ -444,9 +537,9 @@ impl App {
     }
 
     fn view_bar(&self) -> Element<'_, Message> {
-        let left = self.view_left();
-        let right = self.view_right();
-        let center = self.view_center();
+        let left = self.view_region(&self.config.modules.left);
+        let center = self.view_region(&self.config.modules.center);
+        let right = self.view_region(&self.config.modules.right);
 
         let content = stack![
             container_widget(
@@ -466,12 +559,13 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
+        let border_color = self.config.colors.border;
         // The actual 1px `border-bottom: 1px solid @overlay` line.
         let overlay_line = container_widget(Space::new())
             .width(Length::Fill)
             .height(1)
-            .style(|_theme| container::Style {
-                background: Some(DIM.into()),
+            .style(move |_theme| container::Style {
+                background: Some(border_color.into()),
                 ..container::Style::default()
             });
 
@@ -482,15 +576,225 @@ impl App {
             overlay_line,
         ];
 
+        let background = self.config.colors.background;
+        let foreground = self.config.colors.foreground;
         container_widget(layout)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_theme| container::Style {
-                background: Some(BG.into()),
-                text_color: Some(FG),
+            .style(move |_theme| container::Style {
+                background: Some(background.into()),
+                text_color: Some(foreground),
                 ..container::Style::default()
             })
             .into()
+    }
+
+    fn view_region(&self, modules: &[ModuleId]) -> Element<'_, Message> {
+        let items: Vec<Element<'_, Message>> =
+            modules.iter().filter_map(|module| self.view_module(*module)).collect();
+        row(items)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn view_module(&self, module_id: ModuleId) -> Option<Element<'_, Message>> {
+        match module_id {
+            ModuleId::Workspaces => self.view_workspaces(),
+            ModuleId::Mpris => self
+                .mpris
+                .as_ref()
+                .and_then(|mpris| mpris.label())
+                .map(|text| module(self.label(text))),
+            ModuleId::Window => self
+                .window_title
+                .as_ref()
+                .filter(|title| !title.is_empty())
+                .map(|title| {
+                    container_widget(self.label(title.clone()))
+                        .max_width(1200)
+                        .into()
+                }),
+            ModuleId::Mode => (!self.mode.is_empty()).then(|| {
+                container_widget(self.label(self.mode.clone()))
+                    .height(Length::Fill)
+                    .align_y(Alignment::Center)
+                    .into()
+            }),
+            ModuleId::Clock => {
+                let clock_text = if self.clock_alt_mode {
+                    self.clock_alt.clone()
+                } else {
+                    self.clock_main.clone()
+                };
+                Some(
+                    mouse_area(module(self.label(clock_text)))
+                        .on_press(Message::ClockToggle)
+                        .on_enter(Message::TooltipEnter(TooltipKind::Clock))
+                        .on_exit(Message::TooltipExit(TooltipKind::Clock))
+                        .into(),
+                )
+            }
+            ModuleId::Pulseaudio => Some(
+                mouse_area(module(self.label(self.audio.label())))
+                    .on_press(Message::PulseClick)
+                    .on_scroll(|delta| {
+                        let up = match delta {
+                            ScrollDelta::Lines { y, .. } => y > 0.0,
+                            ScrollDelta::Pixels { y, .. } => y > 0.0,
+                        };
+                        Message::PulseScroll(up)
+                    })
+                    .on_enter(Message::TooltipEnter(TooltipKind::Pulse))
+                    .on_exit(Message::TooltipExit(TooltipKind::Pulse))
+                    .into(),
+            ),
+            ModuleId::Cpu => Some(
+                mouse_area(module(self.label(format!("{}% ", self.cpu))))
+                    .on_enter(Message::TooltipEnter(TooltipKind::Cpu))
+                    .on_exit(Message::TooltipExit(TooltipKind::Cpu))
+                    .into(),
+            ),
+            ModuleId::Memory => Some(
+                mouse_area(module(self.label(format!("{}% ", self.memory))))
+                    .on_enter(Message::TooltipEnter(TooltipKind::Memory))
+                    .on_exit(Message::TooltipExit(TooltipKind::Memory))
+                    .into(),
+            ),
+            ModuleId::Tray => self.view_tray(),
+            ModuleId::Network => Some(
+                mouse_area(module(self.label(self.network.kind.icon().to_string())))
+                    .on_press(Message::NetworkClick)
+                    .on_enter(Message::TooltipEnter(TooltipKind::Network))
+                    .on_exit(Message::TooltipExit(TooltipKind::Network))
+                    .into(),
+            ),
+            ModuleId::Language => Some(
+                mouse_area(module(self.label(self.language.clone())))
+                    .on_enter(Message::TooltipEnter(TooltipKind::Language))
+                    .on_exit(Message::TooltipExit(TooltipKind::Language))
+                    .into(),
+            ),
+        }
+    }
+
+    fn view_workspaces(&self) -> Option<Element<'_, Message>> {
+        let active_output = self.bar_output.clone().or_else(|| {
+            self.workspaces
+                .iter()
+                .find(|workspace| workspace.focused)
+                .map(|workspace| workspace.output.clone())
+        });
+
+        let foreground = self.config.colors.foreground;
+        let background = self.config.colors.background;
+        let char_width = (self.config.font.size * 0.615).max(6.0);
+
+        let workspace_buttons: Vec<Element<'_, Message>> = self
+            .workspaces
+            .iter()
+            .filter(|workspace| {
+                active_output
+                    .as_ref()
+                    .is_none_or(|output| workspace.output.is_empty() || &workspace.output == output)
+            })
+            .map(|workspace| {
+                let focused = workspace.focused;
+                // Iced has no intrinsic shrink-wrap for a fill-width underline;
+                // size workspace buttons explicitly like waybar's padded labels.
+                let chars = workspace.name.chars().count().max(1) as f32;
+                let width = (chars * char_width + 16.0).max(24.0);
+                let underline = container_widget(Space::new())
+                    .width(Length::Fill)
+                    .height(2)
+                    .style(move |_theme| container::Style {
+                        background: Some(if focused {
+                            foreground.into()
+                        } else {
+                            Color::TRANSPARENT.into()
+                        }),
+                        ..container::Style::default()
+                    });
+                let label = container_widget(self.label(workspace.name.clone()))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill);
+                let button = button_widget(
+                    container_widget(column![label, underline])
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .width(Length::Fixed(width))
+                .padding(0)
+                .height(Length::Fill)
+                .on_press(Message::WorkspaceClicked(workspace.name.clone()))
+                .style(move |_theme, _status| button::Style {
+                    background: Some(background.into()),
+                    text_color: foreground,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                    snap: true,
+                });
+                button.into()
+            })
+            .collect();
+
+        if workspace_buttons.is_empty() {
+            return None;
+        }
+
+        Some(
+            row(workspace_buttons)
+                .height(Length::Fill)
+                .align_y(Alignment::Center)
+                .into(),
+        )
+    }
+
+    fn view_tray(&self) -> Option<Element<'_, Message>> {
+        if self.tray.is_empty() {
+            return None;
+        }
+        let tray_items: Vec<Element<'_, Message>> = self
+            .tray
+            .iter()
+            .filter_map(|item| {
+                let icon = item.icon.as_ref()?;
+                let widget: Element<'_, Message> = match icon {
+                    tray::TrayIcon::Image(handle) => image(handle.clone())
+                        .width(13)
+                        .height(13)
+                        .content_fit(ContentFit::Contain)
+                        .into(),
+                    tray::TrayIcon::Svg(handle) => svg(handle.clone())
+                        .width(13)
+                        .height(13)
+                        .content_fit(ContentFit::Contain)
+                        .into(),
+                };
+                Some(
+                    mouse_area(widget)
+                        .on_press(Message::TrayPrimary(
+                            item.service.clone(),
+                            item.path.clone(),
+                        ))
+                        .on_middle_press(Message::TraySecondary(
+                            item.service.clone(),
+                            item.path.clone(),
+                        ))
+                        .on_right_press(Message::TrayContext(
+                            item.service.clone(),
+                            item.path.clone(),
+                        ))
+                        .into(),
+                )
+            })
+            .collect();
+        if tray_items.is_empty() {
+            return None;
+        }
+        Some(module(row(tray_items).spacing(10).align_y(Alignment::Center)))
     }
 
     fn view_tooltip(&self, kind: TooltipKind) -> Element<'_, Message> {
@@ -499,12 +803,15 @@ impl App {
             _ => {
                 let mut lines = column![];
                 for line in self.tooltip_lines(kind) {
-                    lines = lines.push(label_text(line));
+                    lines = lines.push(self.label(line));
                 }
                 lines.spacing(2).into()
             }
         };
 
+        let background = self.config.colors.background;
+        let foreground = self.config.colors.foreground;
+        let border = self.config.colors.border;
         let mut tooltip = container_widget(content)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -515,11 +822,11 @@ impl App {
                 bottom: 8.0,
                 left: 10.0,
             })
-            .style(|_theme| container::Style {
-                background: Some(BG.into()),
-                text_color: Some(FG),
+            .style(move |_theme| container::Style {
+                background: Some(background.into()),
+                text_color: Some(foreground),
                 border: Border {
-                    color: DIM,
+                    color: border,
                     width: 1.0,
                     ..Border::default()
                 },
@@ -549,18 +856,24 @@ impl App {
         let days_in_month = (next_first - first).num_days() as u32;
         let offset = first.weekday().num_days_from_monday() as usize;
 
+        let font_size = self.config.font.size;
+        let cell_width = (font_size * 2.0).max(26.0);
+        let light = self.config.colors.light;
+        let foreground = self.config.colors.foreground;
+        let dim = self.config.colors.border;
+
         let header = text_widget(format!("{} {}", year, month_name(month)))
-            .size(16)
-            .color(LIGHT);
+            .size((font_size + 3.0).max(14.0))
+            .color(light);
         let header = container_widget(header).width(Length::Fill).center_x(Length::Fill);
 
         let weekday_names = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
         let mut weekdays = row![];
         for name in weekday_names {
             weekdays = weekdays.push(
-                container_widget(text_widget(name).size(FONT_SIZE).color(DIM))
-                    .width(Length::Fixed(26.0))
-                    .center_x(Length::Fixed(26.0)),
+                container_widget(text_widget(name).size(font_size).color(dim))
+                    .width(Length::Fixed(cell_width))
+                    .center_x(Length::Fixed(cell_width)),
             );
         }
 
@@ -578,15 +891,15 @@ impl App {
             for cell in chunk {
                 let element: Element<'_, Message> = match cell {
                     Some(day) => {
-                        let color = if *day == today.day() { LIGHT } else { FG };
+                        let color = if *day == today.day() { light } else { foreground };
                         container_widget(
-                            text_widget(format!("{day:>2}")).size(FONT_SIZE).color(color),
+                            text_widget(format!("{day:>2}")).size(font_size).color(color),
                         )
-                        .width(Length::Fixed(26.0))
-                        .center_x(Length::Fixed(26.0))
+                        .width(Length::Fixed(cell_width))
+                        .center_x(Length::Fixed(cell_width))
                         .into()
                     }
-                    None => Space::new().width(Length::Fixed(26.0)).into(),
+                    None => Space::new().width(Length::Fixed(cell_width)).into(),
                 };
                 week = week.push(element);
             }
@@ -601,205 +914,6 @@ impl App {
             weeks,
         ]
         .into()
-    }
-
-    fn view_left(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = Vec::new();
-
-        let active_output = self.bar_output.clone().or_else(|| {
-            self.workspaces
-                .iter()
-                .find(|workspace| workspace.focused)
-                .map(|workspace| workspace.output.clone())
-        });
-
-        let workspace_buttons: Vec<Element<'_, Message>> = self
-            .workspaces
-            .iter()
-            .filter(|workspace| {
-                active_output
-                    .as_ref()
-                    .is_none_or(|output| workspace.output.is_empty() || &workspace.output == output)
-            })
-            .map(|workspace| {
-                let focused = workspace.focused;
-                // Iced has no intrinsic shrink-wrap for a fill-width underline;
-                // size workspace buttons explicitly like waybar's padded labels.
-                let chars = workspace.name.chars().count().max(1) as f32;
-                let width = (chars * 8.0 + 16.0).max(24.0);
-                let underline = container_widget(Space::new())
-                    .width(Length::Fill)
-                    .height(2)
-                    .style(move |_theme| container::Style {
-                        background: Some(if focused {
-                            FG.into()
-                        } else {
-                            Color::TRANSPARENT.into()
-                        }),
-                        ..container::Style::default()
-                    });
-                let label = container_widget(label_text(workspace.name.clone()))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill);
-                let button = button_widget(
-                    container_widget(column![label, underline])
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                )
-                .width(Length::Fixed(width))
-                .padding(0)
-                .height(Length::Fill)
-                .on_press(Message::WorkspaceClicked(workspace.name.clone()))
-                .style(flat_button_style);
-                button.into()
-            })
-            .collect();
-
-        if !workspace_buttons.is_empty() {
-            items.push(
-                row(workspace_buttons)
-                    .height(Length::Fill)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-        }
-
-        if let Some(mpris) = &self.mpris {
-            if let Some(text_value) = mpris.label() {
-                items.push(module(label_text(text_value)));
-            }
-        }
-
-        row(items)
-            .height(Length::Fill)
-            .align_y(Alignment::Center)
-            .into()
-    }
-
-    fn view_center(&self) -> Element<'_, Message> {
-        let Some(title) = self.window_title.as_ref().filter(|title| !title.is_empty()) else {
-            return Space::new().into();
-        };
-        container_widget(label_text(title.clone()))
-            .max_width(1200)
-            .into()
-    }
-
-    fn view_right(&self) -> Element<'_, Message> {
-        let mut items: Vec<Element<'_, Message>> = Vec::new();
-
-        if !self.mode.is_empty() {
-            items.push(
-                container_widget(label_text(self.mode.clone()))
-                    .height(Length::Fill)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-        }
-
-        let clock_text = if self.clock_alt_mode {
-            self.clock_alt.clone()
-        } else {
-            self.clock_main.clone()
-        };
-        items.push(
-            mouse_area(module(label_text(clock_text)))
-                .on_press(Message::ClockToggle)
-                .on_enter(Message::TooltipEnter(TooltipKind::Clock))
-                .on_exit(Message::TooltipExit(TooltipKind::Clock))
-                .into(),
-        );
-
-        items.push(
-            mouse_area(module(label_text(self.audio.label())))
-                .on_press(Message::PulseClick)
-                .on_scroll(|delta| {
-                    let up = match delta {
-                        ScrollDelta::Lines { y, .. } => y > 0.0,
-                        ScrollDelta::Pixels { y, .. } => y > 0.0,
-                    };
-                    Message::PulseScroll(up)
-                })
-                .on_enter(Message::TooltipEnter(TooltipKind::Pulse))
-                .on_exit(Message::TooltipExit(TooltipKind::Pulse))
-                .into(),
-        );
-
-        items.push(
-            mouse_area(module(label_text(format!("{}% ", self.cpu))))
-                .on_enter(Message::TooltipEnter(TooltipKind::Cpu))
-                .on_exit(Message::TooltipExit(TooltipKind::Cpu))
-                .into(),
-        );
-        items.push(
-            mouse_area(module(label_text(format!("{}% ", self.memory))))
-                .on_enter(Message::TooltipEnter(TooltipKind::Memory))
-                .on_exit(Message::TooltipExit(TooltipKind::Memory))
-                .into(),
-        );
-
-        if !self.tray.is_empty() {
-            let tray_items: Vec<Element<'_, Message>> = self
-                .tray
-                .iter()
-                .filter_map(|item| {
-                    let icon = item.icon.as_ref()?;
-                    let widget: Element<'_, Message> = match icon {
-                        tray::TrayIcon::Image(handle) => image(handle.clone())
-                            .width(13)
-                            .height(13)
-                            .content_fit(ContentFit::Contain)
-                            .into(),
-                        tray::TrayIcon::Svg(handle) => svg(handle.clone())
-                            .width(13)
-                            .height(13)
-                            .content_fit(ContentFit::Contain)
-                            .into(),
-                    };
-                    Some(
-                        mouse_area(widget)
-                            .on_press(Message::TrayPrimary(
-                                item.service.clone(),
-                                item.path.clone(),
-                            ))
-                            .on_middle_press(Message::TraySecondary(
-                                item.service.clone(),
-                                item.path.clone(),
-                            ))
-                            .on_right_press(Message::TrayContext(
-                                item.service.clone(),
-                                item.path.clone(),
-                            ))
-                            .into(),
-                    )
-                })
-                .collect();
-            if !tray_items.is_empty() {
-                items.push(module(row(tray_items).spacing(10).align_y(Alignment::Center)));
-            }
-        }
-
-        items.push(
-            mouse_area(module(label_text(self.network.kind.icon().to_string())))
-                .on_press(Message::NetworkClick)
-                .on_enter(Message::TooltipEnter(TooltipKind::Network))
-                .on_exit(Message::TooltipExit(TooltipKind::Network))
-                .into(),
-        );
-
-        items.push(
-            mouse_area(module(label_text(self.language.clone())))
-                .on_enter(Message::TooltipEnter(TooltipKind::Language))
-                .on_exit(Message::TooltipExit(TooltipKind::Language))
-                .into(),
-        );
-
-        row(items)
-            .height(Length::Fill)
-            .align_y(Alignment::Center)
-            .into()
     }
 }
 
@@ -851,20 +965,6 @@ fn module<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> 
             left: 10.0,
         })
         .into()
-}
-
-fn label_text(value: impl Into<String>) -> Text<'static> {
-    text_widget(value.into()).size(FONT_SIZE).color(FG)
-}
-
-fn flat_button_style(_theme: &Theme, _status: button::Status) -> button::Style {
-    button::Style {
-        background: Some(BG.into()),
-        text_color: FG,
-        border: Border::default(),
-        shadow: Shadow::default(),
-        snap: true,
-    }
 }
 
 struct SubInput {

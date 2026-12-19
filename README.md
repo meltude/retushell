@@ -69,10 +69,83 @@ development headers plus a C compiler. Using the Nix dev shell:
 just build       # cargo build --release
 just run         # build and run ./target/release/retushell
 just check       # cargo check
-just nix-build   # nix build .#retushell
-just nix-run     # run ./result/bin/retushell
-just dev         # enter the Nix dev shell
 just clean       # cargo clean + remove ./result
+```
+
+## Configuration
+
+retushell reads an optional TOML config file. Lookup order:
+
+1. `--config <PATH>` (or `-c <PATH>`)
+2. `$RETUSHELL_CONFIG`
+3. `$XDG_CONFIG_HOME/retushell/config.toml` (usually `~/.config/retushell/config.toml`)
+4. Built-in defaults matching `waybar.nix` + `palette.nix`
+
+On the first launch, if no default config file exists, retushell creates
+`~/.config/retushell/config.toml` (or `$XDG_CONFIG_HOME/retushell/config.toml`)
+from [`config.example.toml`](./config.example.toml). Missing files passed
+explicitly via `--config` or `$RETUSHELL_CONFIG` are treated as errors instead
+of being created. If the config directory cannot be created, retushell logs a
+warning and continues with the built-in defaults.
+
+An example with every option is in [`config.example.toml`](./config.example.toml);
+you can also copy it manually:
+
+```sh
+mkdir -p ~/.config/retushell
+cp config.example.toml ~/.config/retushell/config.toml
+```
+
+### Module order
+
+Arrange any supported module in `modules.left`, `modules.center`, and
+`modules.right`:
+
+```toml
+[modules]
+left = ["workspaces", "mpris"]
+center = ["window"]
+right = ["mode", "clock", "pulseaudio", "cpu", "memory", "tray", "network", "language"]
+```
+
+Supported modules: `workspaces`, `mpris`, `window`, `mode`, `clock`,
+`pulseaudio`, `cpu`, `memory`, `tray`, `network`, `language`. Waybar-style
+names (`sway/workspaces`, `sway/window`, `sway/mode`, `sway/language`) are
+accepted as aliases. Hidden modules (no MPRIS player, default Sway mode, empty
+tray, no focused window) collapse without leaving gaps.
+
+### Colors
+
+```toml
+[colors]
+background = "#101010"  # aliases: base, surface, bg
+foreground = "#B9B9B9"  # aliases: text, subtle, fg
+light = "#F7F7F7"       # alias: accent
+border = "#525252"      # aliases: overlay, muted, dim
+```
+
+Hex values can be `#RRGGBB`, `#RGB`, or without the leading `#`.
+
+### Fonts
+
+```toml
+[font]
+family = "Mononoki Nerd Font Propo"
+size = 13
+# path = "~/.local/share/fonts/custom.ttf"  # optional explicit font file
+```
+
+`family` is loaded through fontconfig (`fc-match`), and `path` can point to a
+specific font file (with fontconfig fallback). The bar height, module widths,
+and tooltip sizes adapt to the configured font size.
+
+### General
+
+```toml
+[general]
+height = 28
+output = "DP-1"        # optional; CLI OUTPUT argument takes precedence
+tooltip_delay_ms = 350
 ```
 
 Runtime requirements:
