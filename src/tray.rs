@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
 use zbus::blocking::Connection;
-use zbus::message::Header;
-use zbus::zvariant::OwnedValue;
 use zbus::interface;
+use zbus::message::Header;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::Message;
 
@@ -30,6 +30,19 @@ pub struct TrayItem {
     pub service: String,
     pub path: String,
     pub icon: Option<TrayIcon>,
+    pub menu: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub visible: bool,
+    pub separator: bool,
+    pub has_submenu: bool,
+    pub toggle_state: Option<i32>,
+    pub children: Vec<MenuItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +90,7 @@ struct RawItem {
     id: String,
     title: String,
     icon: Option<IconSource>,
+    menu: Option<String>,
 }
 
 struct Watcher {
@@ -199,6 +213,7 @@ fn run_tray(tx: UnboundedSender<Message>) {
                     service: raw.addr.service.clone(),
                     path: raw.addr.path.clone(),
                     icon: raw.icon.as_ref().map(IconSource::to_icon),
+                    menu: raw.menu.clone(),
                 })
                 .collect();
             if tray_items != last_items || raw_items != last_raw {
@@ -236,6 +251,7 @@ fn fetch_item(
         .or_else(|| prop_string(&props, "Title"))
         .unwrap_or_default();
     let title = prop_string(&props, "Title").unwrap_or_default();
+    let menu = props.get("Menu").and_then(prop_object_path);
 
     let icon = pixmap_from_props(&props).or_else(|| {
         let icon_name = prop_string(&props, "IconName")
@@ -261,12 +277,20 @@ fn fetch_item(
         id,
         title,
         icon,
+        menu,
     })
 }
 
 fn prop_string(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
     let value = props.get(key)?.try_clone().ok()?;
     String::try_from(value).ok()
+}
+
+fn prop_object_path(value: &OwnedValue) -> Option<String> {
+    let value = value.try_clone().ok()?;
+    let path = OwnedObjectPath::try_from(value).ok()?;
+    let path = path.to_string();
+    (!path.is_empty() && path != "/").then_some(path)
 }
 
 type Pixmap = (i32, i32, Vec<u8>);
@@ -440,6 +464,183 @@ fn find_file_recursive(
         }
     }
     None
+}
+
+pub fn fetch_menu(service: &str, menu_path: &str) -> Result<Vec<MenuItem>, String> {
+    let connection = Connection::session().map_err(|error| error.to_string())?;
+    let _ = connection.call_method(
+        Some(service),
+        menu_path,
+        Some("com.canonical.dbusmenu"),
+        "AboutToShow",
+        &(0i32,),
+    );
+
+    let reply = connection
+        .call_method(
+            Some(service),
+            menu_path,
+            Some("com.canonical.dbusmenu"),
+            "GetLayout",
+            &(0i32, -1i32, Vec::<String>::new()),
+        )
+        .map_err(|error| error.to_string())?;
+    let body = reply.body();
+    let (_revision, (root_id, properties, children)): (
+        u32,
+        (i32, HashMap<String, Value>, Vec<Value>),
+    ) = body.deserialize().map_err(|error| error.to_string())?;
+
+    let mut parsed_properties = MenuProperties::default();
+    for (key, value) in &properties {
+        apply_menu_property(&mut parsed_properties, key, value);
+    }
+    let _ = root_id;
+    let children: Vec<MenuItem> = children
+        .iter()
+        .filter_map(parse_menu_node)
+        .collect();
+    Ok(children)
+}
+
+#[derive(Default)]
+struct MenuProperties {
+    label: String,
+    enabled: bool,
+    visible: bool,
+    separator: bool,
+    has_children_display: bool,
+    toggle_state: Option<i32>,
+}
+
+fn apply_menu_property(properties: &mut MenuProperties, key: &str, value: &Value<'_>) {
+    let value = unwrap_value(value);
+    match key {
+        "label" => {
+            if let Value::Str(text) = value {
+                properties.label = clean_menu_label(text.as_str());
+            }
+        }
+        "enabled" => {
+            if let Value::Bool(flag) = value {
+                properties.enabled = *flag;
+            }
+        }
+        "visible" => {
+            if let Value::Bool(flag) = value {
+                properties.visible = *flag;
+            }
+        }
+        "type" => {
+            if let Value::Str(kind) = value {
+                properties.separator = kind.as_str() == "separator";
+            }
+        }
+        "children-display" => {
+            if let Value::Str(display) = value {
+                properties.has_children_display = display.as_str() == "submenu";
+            }
+        }
+        "toggle-state" => {
+            properties.toggle_state = match value {
+                Value::I32(state) => Some(*state),
+                Value::U32(state) => Some(*state as i32),
+                Value::I64(state) => Some(*state as i32),
+                Value::U64(state) => Some(*state as i32),
+                _ => None,
+            };
+        }
+        _ => {}
+    }
+}
+
+fn parse_menu_node(value: &Value<'_>) -> Option<MenuItem> {
+    let value = unwrap_value(value);
+    let Value::Structure(structure) = value else {
+        return None;
+    };
+    let fields = structure.fields();
+    if fields.len() < 3 {
+        return None;
+    }
+    let Value::I32(id) = unwrap_value(&fields[0]) else {
+        return None;
+    };
+    let Value::Dict(dict) = unwrap_value(&fields[1]) else {
+        return None;
+    };
+
+    let mut properties = MenuProperties {
+        enabled: true,
+        visible: true,
+        ..MenuProperties::default()
+    };
+    for (key, value) in dict.iter() {
+        if let Value::Str(key) = unwrap_value(key) {
+            apply_menu_property(&mut properties, key.as_str(), value);
+        }
+    }
+
+    let children: Vec<MenuItem> = match unwrap_value(&fields[2]) {
+        Value::Array(array) => array
+            .iter()
+            .filter_map(|child| parse_menu_node(&child))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let has_submenu = properties.has_children_display || !children.is_empty();
+
+    Some(MenuItem {
+        id: *id,
+        label: properties.label,
+        enabled: properties.enabled,
+        visible: properties.visible,
+        separator: properties.separator,
+        has_submenu,
+        toggle_state: properties.toggle_state,
+        children,
+    })
+}
+
+fn unwrap_value<'a, 'b>(value: &'a Value<'b>) -> &'a Value<'b> {
+    match value {
+        Value::Value(inner) => unwrap_value(inner),
+        other => other,
+    }
+}
+
+fn clean_menu_label(label: &str) -> String {
+    let mut result = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '_' {
+            if chars.peek() == Some(&'_') {
+                chars.next();
+                result.push('_');
+            }
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+pub fn menu_event(service: String, menu_path: String, item_id: i32) {
+    thread::spawn(move || {
+        let Ok(connection) = Connection::session() else {
+            return;
+        };
+        let data = Value::from(0i32);
+        if let Err(error) = connection.call_method(
+            Some(service.as_str()),
+            menu_path.as_str(),
+            Some("com.canonical.dbusmenu"),
+            "Event",
+            &(item_id, "clicked", data, 0u32),
+        ) {
+            eprintln!("retushell: dbusmenu click on {service} failed: {error}");
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
