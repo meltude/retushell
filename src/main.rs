@@ -96,9 +96,23 @@ fn main() -> iced_layershell::Result {
         App::update,
         App::view,
     )
-    .style(move |_state: &App, _theme: &Theme| iced::theme::Style {
-        background_color: colors.background,
-        text_color: colors.foreground,
+    .style(move |state: &App, _theme: &Theme| {
+        // iced_tiny_skia's text damage bounds can be ~1px too tight when text
+        // changes or shifts, leaving stray glyph columns behind. Alternating
+        // between two visually identical background colors forces a full
+        // surface redraw on content updates.
+        let background_color = if state.render_toggle {
+            Color {
+                a: 0.999_999_94,
+                ..colors.background
+            }
+        } else {
+            colors.background
+        };
+        iced::theme::Style {
+            background_color,
+            text_color: colors.foreground,
+        }
     })
     .subscription(App::subscription)
     .settings(settings)
@@ -214,6 +228,7 @@ struct TrayMenuPopup {
 
 struct App {
     config: Config,
+    render_toggle: bool,
     bar_output: Option<String>,
     workspaces: Vec<compositor_integration::Workspace>,
     window_title: Option<String>,
@@ -299,6 +314,7 @@ impl App {
 
         Self {
             config,
+            render_toggle: false,
             bar_output,
             workspaces: Vec::new(),
             window_title: None,
@@ -333,26 +349,60 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Workspaces(workspaces) => self.workspaces = workspaces,
-            Message::WindowTitle(title) => self.window_title = title,
-            Message::Mode(mode) => self.mode = mode,
-            Message::Language(language) => self.language = language,
+            Message::Workspaces(workspaces) => {
+                self.workspaces = workspaces;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::WindowTitle(title) => {
+                self.window_title = title;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Mode(mode) => {
+                self.mode = mode;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Language(language) => {
+                self.language = language;
+                self.render_toggle = !self.render_toggle;
+            }
             Message::Clock { main, alt } => {
                 self.clock_main = main;
                 self.clock_alt = alt;
+                self.render_toggle = !self.render_toggle;
             }
-            Message::Cpu(cpu) => self.cpu = cpu,
-            Message::Memory(memory) => self.memory = memory,
-            Message::Network(network) => self.network = network,
-            Message::Audio(audio) => self.audio = audio,
-            Message::Mpris(mpris) => self.mpris = mpris,
-            Message::Tray(tray) => self.tray = tray,
+            Message::Cpu(cpu) => {
+                self.cpu = cpu;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Memory(memory) => {
+                self.memory = memory;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Network(network) => {
+                self.network = network;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Audio(audio) => {
+                self.audio = audio;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Mpris(mpris) => {
+                self.mpris = mpris;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Tray(tray) => {
+                self.tray = tray;
+                self.render_toggle = !self.render_toggle;
+            }
             Message::WorkspaceClicked(name) => {
                 std::thread::spawn(move || {
                     compositor_integration::run_command(&format!("workspace {name}"));
                 });
             }
-            Message::ClockToggle => self.clock_alt_mode = !self.clock_alt_mode,
+            Message::ClockToggle => {
+                self.clock_alt_mode = !self.clock_alt_mode;
+                self.render_toggle = !self.render_toggle;
+            }
             Message::PulseClick => {
                 std::thread::spawn(audio::open_mixer);
             }
@@ -519,6 +569,7 @@ impl App {
                 }
             }
             Message::MprisControl(bus_name, action) => {
+                self.render_toggle = !self.render_toggle;
                 if let Some(info) = self.mpris.as_mut() {
                     if info.bus_name == bus_name && action == mpris::MprisAction::PlayPause {
                         info.status = if info.status == "Playing" {
@@ -576,6 +627,7 @@ impl App {
                     return Task::none();
                 }
                 if item.has_submenu && !item.children.is_empty() {
+                    self.render_toggle = !self.render_toggle;
                     if let Some(menu) = self.tray_menu.as_mut() {
                         menu.levels.push(item.children);
                     }
@@ -590,6 +642,7 @@ impl App {
             Message::TrayMenuBack => {
                 if let Some(menu) = self.tray_menu.as_mut() {
                     if menu.levels.len() > 1 {
+                        self.render_toggle = !self.render_toggle;
                         menu.levels.pop();
                         let menu_id = menu.id;
                         return self.update_tray_menu_geometry(menu_id);
@@ -872,8 +925,11 @@ impl App {
                     .map(|line| line.chars().count())
                     .max()
                     .unwrap_or(1);
-                let char_width = (self.config.font.size * 0.615).max(6.0);
-                let width = ((max_chars as f32 * char_width).ceil() as u32 + 44).max(48);
+                let char_width = (self.config.font.size * 0.6).max(6.0);
+                // 20px horizontal padding + 2px border + a small 4px safety
+                // margin; keeping this tight avoids trailing empty space after
+                // short tooltip lines (cpu/memory/volume).
+                let width = ((max_chars as f32 * char_width).ceil() as u32 + 26).max(44);
                 let line_height = (self.config.font.size * 1.46).ceil() as u32;
                 let height = lines.len() as u32 * line_height + 18;
                 (width, height)
