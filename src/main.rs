@@ -4,11 +4,11 @@ mod config;
 mod mpris;
 mod system;
 mod tray;
+mod util;
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -183,7 +183,7 @@ fn load_fonts(config: &Config) -> Vec<Cow<'static, [u8]>> {
         }
     }
 
-    let output = Command::new("fc-match")
+    let output = util::command("fc-match")
         .args(["--format=%{file}", config.font.family])
         .output();
     if let Ok(output) = output {
@@ -411,7 +411,7 @@ impl App {
             }
             Message::NetworkClick => {
                 std::thread::spawn(|| {
-                    if let Err(error) = Command::new("foot").args(["-e", "iwctl"]).spawn() {
+                    if let Err(error) = util::command("foot").args(["-e", "iwctl"]).spawn() {
                         eprintln!("retushell: failed to launch foot -e iwctl: {error}");
                     }
                 });

@@ -45,7 +45,7 @@ pub struct MenuItem {
     pub children: Vec<MenuItem>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ItemAddr {
     service: String,
     path: String,
@@ -155,72 +155,97 @@ pub fn spawn_worker(tx: UnboundedSender<Message>) {
 fn run_tray(tx: UnboundedSender<Message>) {
     let items = Arc::new(Mutex::new(Vec::<ItemAddr>::new()));
 
-    let conn = loop {
-        let watcher = Watcher {
-            items: items.clone(),
-        };
-        match zbus::blocking::connection::Builder::session()
-            .and_then(|builder| builder.name(WATCHER_BUS))
-            .and_then(|builder| builder.serve_at(WATCHER_PATH, watcher))
-            .and_then(|builder| builder.build())
-        {
-            Ok(conn) => break conn,
-            Err(error) => {
-                if tx.is_closed() {
-                    return;
-                }
-                eprintln!(
-                    "retushell: could not own {WATCHER_BUS} (another tray host running?): {error}"
-                );
-                thread::sleep(Duration::from_secs(3));
-                if let Ok(conn) = Connection::session() {
-                    // Somebody else owns the watcher; at least serve the connection.
-                    drop(conn);
-                }
-            }
-        }
-    };
+    // Keep the StatusNotifierWatcher name on its own connection and thread.
+    // If that connection drops, reacquire it without touching the item list
+    // that drives the bar icons.
+    let watcher_items = items.clone();
+    let watcher_tx = tx.clone();
+    thread::Builder::new()
+        .name("tray-watcher".into())
+        .spawn(move || run_watcher(watcher_items, watcher_tx))
+        .ok();
 
-    let mut last_raw: Vec<RawItem> = Vec::new();
+    let mut connection: Option<Connection> = None;
+    let mut cache: HashMap<ItemAddr, RawItem> = HashMap::new();
     let mut last_items: Vec<TrayItem> = Vec::new();
     let mut icon_cache: HashMap<(String, String), Option<IconSource>> = HashMap::new();
     let mut second: u64 = 0;
 
     loop {
+        if connection.is_none() {
+            connection = Connection::session().ok();
+        }
+
         let addresses = items.lock().map(|items| items.clone()).unwrap_or_default();
         let mut raw_items = Vec::new();
         let mut dead = Vec::new();
+        let mut connection_failed = false;
 
-        for addr in addresses {
-            match fetch_item(&conn, &addr, &mut icon_cache) {
-                Ok(raw) => raw_items.push(raw),
-                Err(_) => dead.push(addr),
+        if let Some(conn) = connection.as_ref() {
+            for addr in &addresses {
+                match fetch_item(conn, addr, &mut icon_cache) {
+                    Ok(raw) => {
+                        cache.insert(addr.clone(), raw.clone());
+                        raw_items.push(raw);
+                    }
+                    Err(_) => match dbus_name_has_owner(conn, &addr.service) {
+                        Some(true) => {
+                            // Temporary failure while the app is still alive:
+                            // keep showing the last known icon instead of
+                            // making the tray item disappear.
+                            if let Some(cached) = cache.get(addr) {
+                                raw_items.push(cached.clone());
+                            }
+                        }
+                        Some(false) => {
+                            dead.push(addr.clone());
+                        }
+                        None => {
+                            connection_failed = true;
+                            if let Some(cached) = cache.get(addr) {
+                                raw_items.push(cached.clone());
+                            }
+                        }
+                    },
+                }
+                if connection_failed {
+                    break;
+                }
             }
+        } else {
+            connection_failed = true;
         }
 
-        if !dead.is_empty() {
+        if connection_failed {
+            // Keep cached icons on screen while the daemon connection restarts.
+            raw_items = addresses
+                .iter()
+                .filter_map(|addr| cache.get(addr).cloned())
+                .collect();
+            connection = None;
+        } else if !dead.is_empty() {
             if let Ok(mut items) = items.lock() {
                 items.retain(|addr| !dead.contains(addr));
             }
+            for addr in &dead {
+                cache.remove(addr);
+            }
         }
 
-        if raw_items != last_raw {
-            let tray_items: Vec<TrayItem> = raw_items
-                .iter()
-                .map(|raw| TrayItem {
-                    id: raw.id.clone(),
-                    title: raw.title.clone(),
-                    service: raw.addr.service.clone(),
-                    path: raw.addr.path.clone(),
-                    icon: raw.icon.as_ref().map(IconSource::to_icon),
-                    menu: raw.menu.clone(),
-                })
-                .collect();
-            if tray_items != last_items || raw_items != last_raw {
-                let _ = tx.unbounded_send(Message::Tray(tray_items.clone()));
-                last_items = tray_items;
-            }
-            last_raw = raw_items;
+        let tray_items: Vec<TrayItem> = raw_items
+            .iter()
+            .map(|raw| TrayItem {
+                id: raw.id.clone(),
+                title: raw.title.clone(),
+                service: raw.addr.service.clone(),
+                path: raw.addr.path.clone(),
+                icon: raw.icon.as_ref().map(IconSource::to_icon),
+                menu: raw.menu.clone(),
+            })
+            .collect();
+        if tray_items != last_items {
+            let _ = tx.unbounded_send(Message::Tray(tray_items.clone()));
+            last_items = tray_items;
         }
 
         // Icon theme lookups can create new icon files in the meantime; periodically
@@ -231,6 +256,66 @@ fn run_tray(tx: UnboundedSender<Message>) {
         second += 1;
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn run_watcher(items: Arc<Mutex<Vec<ItemAddr>>>, tx: UnboundedSender<Message>) {
+    loop {
+        if tx.is_closed() {
+            return;
+        }
+        let watcher = Watcher {
+            items: items.clone(),
+        };
+        let connection = match zbus::blocking::connection::Builder::session()
+            .and_then(|builder| builder.name(WATCHER_BUS))
+            .and_then(|builder| builder.serve_at(WATCHER_PATH, watcher))
+            .and_then(|builder| builder.build())
+        {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!(
+                    "retushell: could not own {WATCHER_BUS} (another tray host running?): {error}"
+                );
+                thread::sleep(Duration::from_secs(3));
+                continue;
+            }
+        };
+
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            if tx.is_closed() {
+                return;
+            }
+            let unique_name = connection.unique_name().map(ToString::to_string);
+            let owner = connection
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "GetNameOwner",
+                    &(WATCHER_BUS,),
+                )
+                .ok()
+                .and_then(|reply| reply.body().deserialize::<String>().ok());
+            if owner.is_none() || owner != unique_name {
+                eprintln!("retushell: tray watcher connection lost; reacquiring");
+                break;
+            }
+        }
+    }
+}
+
+fn dbus_name_has_owner(conn: &Connection, name: &str) -> Option<bool> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "NameHasOwner",
+            &(name,),
+        )
+        .ok()?;
+    reply.body().deserialize::<bool>().ok()
 }
 
 fn fetch_item(

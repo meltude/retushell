@@ -1,10 +1,9 @@
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
 
-use crate::Message;
+use crate::{Message, util};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioState {
@@ -49,10 +48,11 @@ pub fn spawn_worker(tx: UnboundedSender<Message>) {
                         description = new_description;
                     }
                 }
-                let state = read_state(description.clone());
-                if last.as_ref() != Some(&state) {
-                    let _ = tx.unbounded_send(Message::Audio(state.clone()));
-                    last = Some(state);
+                if let Some(state) = read_state(description.clone()) {
+                    if last.as_ref() != Some(&state) {
+                        let _ = tx.unbounded_send(Message::Audio(state.clone()));
+                        last = Some(state);
+                    }
                 }
                 tick += 1;
                 thread::sleep(Duration::from_millis(500));
@@ -61,36 +61,35 @@ pub fn spawn_worker(tx: UnboundedSender<Message>) {
         .ok();
 }
 
-fn read_state(description: String) -> AudioState {
-    let output = Command::new("wpctl")
+fn read_state(description: String) -> Option<AudioState> {
+    let output = util::command("wpctl")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output();
-    let Ok(output) = output else {
-        return AudioState {
-            volume: 0,
-            muted: false,
-            description,
-        };
-    };
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let muted = text.contains("[MUTED]");
-    let volume = text
+    let fraction = text
         .split_whitespace()
-        .find_map(|token| token.parse::<f64>().ok())
-        .map(|fraction| (fraction * 100.0).round().clamp(0.0, 255.0) as u8)
-        .unwrap_or(0);
-    AudioState {
+        .find_map(|token| token.parse::<f64>().ok())?;
+    let volume = (fraction * 100.0).round().clamp(0.0, 255.0) as u8;
+    Some(AudioState {
         volume,
         muted,
         description,
-    }
+    })
 }
 
 fn read_sink_description() -> Option<String> {
-    let output = Command::new("wpctl")
+    let output = util::command("wpctl")
         .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut node_description = None;
     let mut device_description = None;
@@ -114,13 +113,13 @@ fn read_sink_description() -> Option<String> {
 
 pub fn step_volume(up: bool) {
     let step = if up { "1%+" } else { "1%-" };
-    let _ = Command::new("wpctl")
+    let _ = util::command("wpctl")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", step, "-l", "1.0"])
         .status();
 }
 
 pub fn open_mixer() {
-    if let Err(error) = Command::new("foot").args(["-e", "wiremix"]).spawn() {
+    if let Err(error) = util::command("foot").args(["-e", "wiremix"]).spawn() {
         eprintln!("retushell: failed to launch foot -e wiremix: {error}");
     }
 }
