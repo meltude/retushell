@@ -44,12 +44,13 @@
             wayland
           ];
 
-          # wayland-backend and xkbcommon-dl load their shared libraries with
-          # dlopen, so Nix's RPATH fixup cannot find them on its own.
           postFixup = ''
             wrapProgram $out/bin/retushell \
               --prefix LD_LIBRARY_PATH : ${
-                pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.libxkbcommon ]
+                pkgs.lib.makeLibraryPath [
+                  pkgs.wayland
+                  pkgs.libxkbcommon
+                ]
               }
           '';
 
@@ -98,7 +99,10 @@
         {
           default = pkgs.mkShell {
             inputsFrom = [ retushell ];
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.libxkbcommon ];
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+              pkgs.wayland
+              pkgs.libxkbcommon
+            ];
             packages = with pkgs; [
               cargo
               rustc
