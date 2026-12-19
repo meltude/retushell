@@ -4,7 +4,7 @@
 
 [general]
 # output = "DP-1"       # pin the bar to a Sway output (overridden by the CLI OUTPUT arg)
-height = 28             # bar height in pixels; also sets the exclusive zone
+height = 28            # bar height in pixels; also sets the exclusive zone
 tooltip_delay_ms = 350
 
 [font]
@@ -14,16 +14,21 @@ size = 13
 # If family is changed, prefer a Nerd Font so bar icons remain available.
 
 [colors]
-# Hex colors (#RRGGBB or #RGB). Aliases in comments are accepted too.
-background = "#101010"  # also: base, surface, bg
-foreground = "#B9B9B9"  # also: text, subtle, fg
-light = "#F7F7F7"       # also: accent (calendar header, today highlight)
-border = "#525252"      # also: overlay, muted, dim (bottom border, tooltip border)
+background = "#101010" # also: base, surface, bg
+foreground = "#B9B9B9" # also: text, subtle, fg
+light = "#F7F7F7"      # also: accent (calendar header, today highlight)
+border = "#525252"     # also: overlay, muted, dim (bottom border, tooltip border)
 
 [modules]
-# Any supported module can go in any region and in any order:
-# workspaces, mpris, window, mode, clock, pulseaudio, cpu, memory, tray, network, language
-# Waybar-style names are accepted too (sway/workspaces, sway/window, sway/mode, sway/language).
 left = ["workspaces", "mpris"]
 center = ["window"]
-right = ["mode", "clock", "pulseaudio", "cpu", "memory", "tray", "network", "language"]
+right = [
+  "mode",
+  "clock",
+  "pulseaudio",
+  "cpu",
+  "memory",
+  "tray",
+  "network",
+  "language",
+]
