@@ -25,7 +25,7 @@ use iced::widget::{
 };
 use iced::{
     Alignment, Border, Color, ContentFit, Element, Font, Length, Padding, Pixels, Shadow,
-    Subscription, Task, Theme,
+    Subscription, Task, Theme, border::Radius,
 };
 use iced_layershell::build_pattern::daemon;
 use iced_layershell::reexport::{
@@ -305,8 +305,8 @@ impl App {
     fn new(bar_output: Option<String>, config: Config) -> Self {
         let (tx, rx) = unbounded();
         compositor_integration::spawn_worker(tx.clone());
-        system::spawn_workers(tx.clone());
-        audio::spawn_worker(tx.clone());
+        system::spawn_workers(tx.clone(), config.clock.clone(), config.intervals);
+        audio::spawn_worker(tx.clone(), config.intervals);
         mpris::spawn_worker(tx.clone());
         tray::spawn_worker(tx.clone());
         let sender = tx.clone();
@@ -404,15 +404,20 @@ impl App {
                 self.render_toggle = !self.render_toggle;
             }
             Message::PulseClick => {
-                std::thread::spawn(audio::open_mixer);
+                let command = self.config.audio.mixer_command.clone();
+                std::thread::spawn(move || audio::open_mixer(&command));
             }
             Message::PulseScroll(up) => {
-                std::thread::spawn(move || audio::step_volume(up));
+                let step = self.config.audio.volume_step;
+                std::thread::spawn(move || audio::step_volume(up, step));
             }
             Message::NetworkClick => {
-                std::thread::spawn(|| {
-                    if let Err(error) = util::command("foot").args(["-e", "iwctl"]).spawn() {
-                        eprintln!("retushell: failed to launch foot -e iwctl: {error}");
+                let command = self.config.network.click_command.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) =
+                        util::command("sh").args(["-c", command.as_str()]).spawn()
+                    {
+                        eprintln!("retushell: failed to launch `{command}`: {error}");
                     }
                 });
             }
@@ -511,6 +516,11 @@ impl App {
             Message::WindowUnfocused(id) => {
                 if self.tray_menu.as_ref().map(|menu| menu.id) == Some(id) {
                     if let Some(task) = self.close_tray_menu() {
+                        return task;
+                    }
+                }
+                if self.config.mpris.close_on_unfocused && self.mpris_popup == Some(id) {
+                    if let Some(task) = self.close_mpris_popup() {
                         return task;
                     }
                 }
@@ -669,6 +679,20 @@ impl App {
         Task::none()
     }
 
+    fn module<'a>(&self, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+        let style = self.config.style;
+        container_widget(content)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                top: style.module_padding_y as f32,
+                right: style.module_padding_x as f32,
+                bottom: style.module_padding_y as f32,
+                left: style.module_padding_x as f32,
+            })
+            .into()
+    }
+
     fn label(&self, value: impl Into<String>) -> Text<'static> {
         text_widget(value.into())
             .size(self.config.font.size)
@@ -741,7 +765,9 @@ impl App {
                     })
                     .map(|workspace| {
                         let chars = workspace.name.chars().count().max(1) as f32;
-                        (chars * char_width + 16.0).max(24.0)
+                        let style = self.config.style;
+                        (chars * char_width + 2.0 * style.workspace_padding_x as f32)
+                            .max(style.workspace_min_width as f32)
                     })
                     .sum()
             }
@@ -780,7 +806,11 @@ impl App {
                 if count == 0 {
                     0.0
                 } else {
-                    count as f32 * 13.0 + (count.saturating_sub(1)) as f32 * 10.0 + 20.0
+                    let icon_size = self.config.tray.icon_size as f32;
+                    let spacing = self.config.tray.spacing as f32;
+                    count as f32 * icon_size
+                        + (count.saturating_sub(1)) as f32 * spacing
+                        + 20.0
                 }
             }
             ModuleId::Network => self.text_width(self.network.kind.icon()) + 20.0,
@@ -821,7 +851,14 @@ impl App {
             .iter()
             .filter(|item| item.icon.is_some())
             .position(|item| item.service == service && item.path == path)?;
-        Some(module_x + 10.0 + index as f32 * 23.0 + 6.5)
+        let icon_size = self.config.tray.icon_size as f32;
+        let spacing = self.config.tray.spacing as f32;
+        Some(
+            module_x
+                + self.config.style.module_padding_x as f32
+                + index as f32 * (icon_size + spacing)
+                + icon_size / 2.0,
+        )
     }
 
     fn tray_item_height(&self) -> f32 {
@@ -836,15 +873,17 @@ impl App {
             .unwrap_or_default();
         let has_back = menu.levels.len() > 1;
         let char_width = (self.config.font.size * 0.615).max(6.0);
+        let style = self.config.style;
         let item_height = self.tray_item_height();
+        let separator_height = style.tray_menu_padding as f32 * 1.5;
         let mut max_chars = if has_back { 4usize } else { 1usize };
-        let mut height = 12.0;
+        let mut height = 2.0 * style.tray_menu_padding as f32;
         if has_back {
             height += item_height;
         }
         for item in items {
             if item.separator {
-                height += 9.0;
+                height += separator_height;
             } else {
                 height += item_height;
             }
@@ -857,7 +896,10 @@ impl App {
             }
             max_chars = max_chars.max(chars);
         }
-        let width = ((max_chars as f32 * char_width + 48.0) as u32).clamp(160, 420);
+        let extra = 2.0 * (style.tray_menu_padding + style.tray_menu_item_padding) as f32
+            + 2.0 * style.border_width as f32
+            + 14.0;
+        let width = ((max_chars as f32 * char_width + extra) as u32).clamp(160, 420);
         (width, height.ceil() as u32)
     }
 
@@ -888,8 +930,27 @@ impl App {
 
     fn mpris_popup_size(&self) -> (u32, u32) {
         let font_size = self.config.font.size;
-        let width = ((font_size * 29.0).round() as u32).max(340);
-        let height = ((font_size * 12.5).round() as u32) + 28;
+        let mpris = self.config.mpris;
+        let width = mpris
+            .width
+            .unwrap_or_else(|| ((font_size * 29.0).round() as u32).max(340));
+        let height = mpris.height.unwrap_or_else(|| {
+            let line_height = (font_size * 1.46).ceil() as u32;
+            let icon_size = (font_size + 2.0).max(14.0).ceil() as u32;
+            let control_height = icon_size + 10;
+            // Original layout height without padding (padding was 12px * 2).
+            let mut height = ((font_size * 12.5).round() as u32) + 4;
+            if !mpris.show_album {
+                height = height.saturating_sub(line_height);
+            }
+            if !mpris.show_progress {
+                height = height.saturating_sub(line_height + 10);
+            }
+            if !mpris.show_controls {
+                height = height.saturating_sub(control_height + 10);
+            }
+            height + mpris.padding * 2
+        });
         (width, height)
     }
 
@@ -911,11 +972,17 @@ impl App {
     }
 
     fn tooltip_size(&self, kind: TooltipKind) -> (u32, u32) {
+        let style = self.config.style;
         match kind {
             TooltipKind::Clock => {
                 let cell_width = (self.config.font.size * 2.0).max(26.0);
-                let width = (cell_width * 7.0).ceil() as u32 + 22;
-                let height = (self.config.font.size * 12.0 + 34.0).ceil() as u32;
+                let width = (cell_width * 7.0).ceil() as u32
+                    + 2 * style.tooltip_padding_x
+                    + 2 * style.border_width;
+                let height = (self.config.font.size * 12.0).ceil() as u32
+                    + 2 * style.tooltip_padding_y
+                    + 2 * style.border_width
+                    + 16;
                 (width, height)
             }
             _ => {
@@ -926,12 +993,17 @@ impl App {
                     .max()
                     .unwrap_or(1);
                 let char_width = (self.config.font.size * 0.6).max(6.0);
-                // 20px horizontal padding + 2px border + a small 4px safety
-                // margin; keeping this tight avoids trailing empty space after
-                // short tooltip lines (cpu/memory/volume).
-                let width = ((max_chars as f32 * char_width).ceil() as u32 + 26).max(44);
+                // inner padding + border + a small 4px safety margin; keeping
+                // this tight avoids trailing empty space after short tooltip
+                // lines (cpu/memory/volume).
+                let width = ((max_chars as f32 * char_width).ceil() as u32
+                    + 2 * style.tooltip_padding_x
+                    + 2 * style.border_width
+                    + 4)
+                    .max(44);
                 let line_height = (self.config.font.size * 1.46).ceil() as u32;
-                let height = lines.len() as u32 * line_height + 18;
+                let height =
+                    lines.len() as u32 * line_height + 2 * style.tooltip_padding_y + 2 * style.border_width;
                 (width, height)
             }
         }
@@ -1137,10 +1209,11 @@ impl App {
         .height(Length::Fill);
 
         let border_color = self.config.colors.border;
-        // The actual 1px `border-bottom: 1px solid @overlay` line.
+        let border_width = self.config.style.border_width;
+        // The actual `border-bottom: 1px solid @overlay` line.
         let overlay_line = container_widget(Space::new())
             .width(Length::Fill)
-            .height(1)
+            .height(Length::Fixed(border_width as f32))
             .style(move |_theme| container::Style {
                 background: Some(border_color.into()),
                 ..container::Style::default()
@@ -1183,7 +1256,7 @@ impl App {
                 .as_ref()
                 .and_then(|mpris| mpris.label())
                 .map(|text| {
-                    mouse_area(module(self.label(text)))
+                    mouse_area(self.module(self.label(text)))
                         .on_press(Message::MprisToggle)
                         .into()
                 }),
@@ -1209,7 +1282,7 @@ impl App {
                     self.clock_main.clone()
                 };
                 Some(
-                    mouse_area(module(self.label(clock_text)))
+                    mouse_area(self.module(self.label(clock_text)))
                         .on_press(Message::ClockToggle)
                         .on_enter(Message::TooltipEnter(TooltipKind::Clock))
                         .on_exit(Message::TooltipExit(TooltipKind::Clock))
@@ -1217,7 +1290,7 @@ impl App {
                 )
             }
             ModuleId::Pulseaudio => Some(
-                mouse_area(module(self.label(self.audio.label())))
+                mouse_area(self.module(self.label(self.audio.label())))
                     .on_press(Message::PulseClick)
                     .on_scroll(|delta| {
                         let up = match delta {
@@ -1231,27 +1304,27 @@ impl App {
                     .into(),
             ),
             ModuleId::Cpu => Some(
-                mouse_area(module(self.label(format!("{}% ", self.cpu))))
+                mouse_area(self.module(self.label(format!("{}% ", self.cpu))))
                     .on_enter(Message::TooltipEnter(TooltipKind::Cpu))
                     .on_exit(Message::TooltipExit(TooltipKind::Cpu))
                     .into(),
             ),
             ModuleId::Memory => Some(
-                mouse_area(module(self.label(format!("{}% ", self.memory))))
+                mouse_area(self.module(self.label(format!("{}% ", self.memory))))
                     .on_enter(Message::TooltipEnter(TooltipKind::Memory))
                     .on_exit(Message::TooltipExit(TooltipKind::Memory))
                     .into(),
             ),
             ModuleId::Tray => self.view_tray(),
             ModuleId::Network => Some(
-                mouse_area(module(self.label(self.network.kind.icon().to_string())))
+                mouse_area(self.module(self.label(self.network.kind.icon().to_string())))
                     .on_press(Message::NetworkClick)
                     .on_enter(Message::TooltipEnter(TooltipKind::Network))
                     .on_exit(Message::TooltipExit(TooltipKind::Network))
                     .into(),
             ),
             ModuleId::Language => Some(
-                mouse_area(module(self.label(self.language.clone())))
+                mouse_area(self.module(self.label(self.language.clone())))
                     .on_enter(Message::TooltipEnter(TooltipKind::Language))
                     .on_exit(Message::TooltipExit(TooltipKind::Language))
                     .into(),
@@ -1269,6 +1342,9 @@ impl App {
 
         let foreground = self.config.colors.foreground;
         let background = self.config.colors.background;
+        let style = self.config.style;
+        let hover_background = style.hover_background;
+        let pressed_background = style.pressed_background;
         let char_width = (self.config.font.size * 0.615).max(6.0);
 
         let workspace_buttons: Vec<Element<'_, Message>> = self
@@ -1284,10 +1360,11 @@ impl App {
                 // Iced has no intrinsic shrink-wrap for a fill-width underline;
                 // size workspace buttons explicitly like waybar's padded labels.
                 let chars = workspace.name.chars().count().max(1) as f32;
-                let width = (chars * char_width + 16.0).max(24.0);
+                let width = (chars * char_width + 2.0 * style.workspace_padding_x as f32)
+                    .max(style.workspace_min_width as f32);
                 let underline = container_widget(Space::new())
                     .width(Length::Fill)
-                    .height(2)
+                    .height(Length::Fixed(style.underline_height as f32))
                     .style(move |_theme| container::Style {
                         background: Some(if focused {
                             foreground.into()
@@ -1310,8 +1387,15 @@ impl App {
                 .padding(0)
                 .height(Length::Fill)
                 .on_press(Message::WorkspaceClicked(workspace.name.clone()))
-                .style(move |_theme, _status| button::Style {
-                    background: Some(background.into()),
+                .style(move |_theme, status| button::Style {
+                    background: Some(
+                        match status {
+                            button::Status::Hovered => hover_background,
+                            button::Status::Pressed => pressed_background,
+                            _ => background,
+                        }
+                        .into(),
+                    ),
                     text_color: foreground,
                     border: Border::default(),
                     shadow: Shadow::default(),
@@ -1337,6 +1421,7 @@ impl App {
         if self.tray.is_empty() {
             return None;
         }
+        let icon_size = Length::Fixed(self.config.tray.icon_size as f32);
         let tray_items: Vec<Element<'_, Message>> = self
             .tray
             .iter()
@@ -1344,13 +1429,13 @@ impl App {
                 let icon = item.icon.as_ref()?;
                 let widget: Element<'_, Message> = match icon {
                     tray::TrayIcon::Image(handle) => image(handle.clone())
-                        .width(13)
-                        .height(13)
+                        .width(icon_size)
+                        .height(icon_size)
                         .content_fit(ContentFit::Contain)
                         .into(),
                     tray::TrayIcon::Svg(handle) => svg(handle.clone())
-                        .width(13)
-                        .height(13)
+                        .width(icon_size)
+                        .height(icon_size)
                         .content_fit(ContentFit::Contain)
                         .into(),
                 };
@@ -1375,7 +1460,11 @@ impl App {
         if tray_items.is_empty() {
             return None;
         }
-        Some(module(row(tray_items).spacing(10).align_y(Alignment::Center)))
+        Some(self.module(
+            row(tray_items)
+                .spacing(self.config.tray.spacing)
+                .align_y(Alignment::Center),
+        ))
     }
 
     fn control_button(
@@ -1386,7 +1475,10 @@ impl App {
     ) -> Element<'static, Message> {
         let foreground = self.config.colors.foreground;
         let border = self.config.colors.border;
-        let dim = self.config.colors.border;
+        let style = self.config.style;
+        let dim = style.disabled_foreground;
+        let hover_background = style.hover_background;
+        let pressed_background = style.pressed_background;
         let text_color = if enabled { foreground } else { dim };
         let icon_size = (self.config.font.size + 2.0).max(14.0);
 
@@ -1401,7 +1493,8 @@ impl App {
             .style(move |_theme, status| button::Style {
                 background: Some(
                     match status {
-                        button::Status::Hovered | button::Status::Pressed if enabled => border,
+                        button::Status::Hovered if enabled => hover_background,
+                        button::Status::Pressed if enabled => pressed_background,
                         _ => Color::TRANSPARENT,
                     }
                     .into(),
@@ -1409,7 +1502,8 @@ impl App {
                 text_color,
                 border: Border {
                     color: if enabled { border } else { dim },
-                    width: 1.0,
+                    width: style.border_width as f32,
+                    radius: Radius::new(style.corner_radius as f32),
                     ..Border::default()
                 },
                 shadow: Shadow::default(),
@@ -1424,8 +1518,10 @@ impl App {
         let light = self.config.colors.light;
         let border = self.config.colors.border;
         let font_size = self.config.font.size;
+        let mpris_config = self.config.mpris;
+        let style = self.config.style;
         let (popup_width, _) = self.mpris_popup_size();
-        let inner_width = (popup_width as f32 - 24.0).max(100.0);
+        let inner_width = (popup_width as f32 - 2.0 * mpris_config.padding as f32).max(40.0);
         let max_chars = |size: f32| -> usize {
             ((inner_width / (size * 0.615).max(6.0)).floor() as usize).max(6)
         };
@@ -1572,16 +1668,22 @@ impl App {
                 .spacing(10)
                 .align_y(Alignment::Center);
 
-                column![
+                let status_text = if mpris_config.show_player && !info.player.is_empty() {
+                    let player = truncate_chars(
+                        &info.player,
+                        max_chars(font_size).saturating_sub(12).max(6),
+                    );
+                    format!(
+                        "{} {} · {player}",
+                        info.status_icon(),
+                        info.status_label()
+                    )
+                } else {
+                    format!("{} {}", info.status_icon(), info.status_label())
+                };
+                let mut content = column![
                     row![
-                        self.label_color(
-                            format!(
-                                "{} {}",
-                                info.status_icon(),
-                                info.status_label()
-                            ),
-                            status_color
-                        ),
+                        self.label_color(status_text, status_color),
                         Space::new().width(Length::Fill),
                         close,
                     ]
@@ -1589,17 +1691,27 @@ impl App {
                     Space::new().height(Length::Fixed(8.0)),
                     text_widget(title_text).size(font_size + 2.0).color(title_color),
                     self.label_color(artist_text, foreground),
-                    self.label_color(album_text, border),
-                    Space::new().height(Length::Fixed(8.0)),
-                    progress_bar,
-                    Space::new().height(Length::Fixed(4.0)),
-                    time_row,
-                    Space::new().height(Length::Fixed(10.0)),
-                    container_widget(controls)
-                        .width(Length::Fill)
-                        .center_x(Length::Fill),
-                ]
-                .into()
+                ];
+                if mpris_config.show_album {
+                    content = content.push(self.label_color(album_text, border));
+                }
+                if mpris_config.show_progress {
+                    content = content
+                        .push(Space::new().height(Length::Fixed(8.0)))
+                        .push(progress_bar)
+                        .push(Space::new().height(Length::Fixed(4.0)))
+                        .push(time_row);
+                }
+                if mpris_config.show_controls {
+                    content = content
+                        .push(Space::new().height(Length::Fixed(10.0)))
+                        .push(
+                            container_widget(controls)
+                                .width(Length::Fill)
+                                .center_x(Length::Fill),
+                        );
+                }
+                content.into()
             }
         };
 
@@ -1607,17 +1719,18 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                top: 12.0,
-                right: 12.0,
-                bottom: 12.0,
-                left: 12.0,
+                top: mpris_config.padding as f32,
+                right: mpris_config.padding as f32,
+                bottom: mpris_config.padding as f32,
+                left: mpris_config.padding as f32,
             })
             .style(move |_theme| container::Style {
                 background: Some(background.into()),
                 text_color: Some(foreground),
                 border: Border {
                     color: border,
-                    width: 1.0,
+                    width: style.border_width as f32,
+                    radius: Radius::new(style.corner_radius as f32),
                     ..Border::default()
                 },
                 ..container::Style::default()
@@ -1636,9 +1749,23 @@ impl App {
         let background = self.config.colors.background;
         let foreground = self.config.colors.foreground;
         let border = self.config.colors.border;
+        let style = self.config.style;
+        let hover_background = style.hover_background;
+        let pressed_background = style.pressed_background;
+        let disabled_foreground = style.disabled_foreground;
+        let menu_padding = style.tray_menu_padding as f32;
+        let item_padding = style.tray_menu_item_padding as f32;
+        let separator_height = menu_padding * 1.5;
         let font_size = self.config.font.size;
         let char_width = (font_size * 0.615).max(6.0);
-        let max_chars = (((popup_width as f32 - 38.0) / char_width).floor() as usize).max(4);
+        let max_chars = (((popup_width as f32
+            - 2.0 * menu_padding
+            - 2.0 * item_padding
+            - 2.0 * style.border_width as f32
+            - 4.0)
+            / char_width)
+            .floor() as usize)
+            .max(4);
         let item_height = self.tray_item_height();
 
         let mut content = column![];
@@ -1660,15 +1787,16 @@ impl App {
                 .height(Length::Fixed(item_height))
                 .padding(Padding {
                     top: 0.0,
-                    right: 10.0,
+                    right: item_padding,
                     bottom: 0.0,
-                    left: 10.0,
+                    left: item_padding,
                 })
                 .on_press(Message::TrayMenuBack)
                 .style(move |_theme, status| button::Style {
                     background: Some(
                         match status {
-                            button::Status::Hovered | button::Status::Pressed => border,
+                            button::Status::Hovered => hover_background,
+                            button::Status::Pressed => pressed_background,
                             _ => Color::TRANSPARENT,
                         }
                         .into(),
@@ -1684,7 +1812,7 @@ impl App {
         for item in items.into_iter().filter(|item| item.visible) {
             if item.separator {
                 let separator = container_widget(Space::new())
-                    .height(Length::Fixed(1.0))
+                    .height(Length::Fixed(style.border_width as f32))
                     .width(Length::Fill)
                     .style(move |_theme| container::Style {
                         background: Some(border.into()),
@@ -1692,7 +1820,7 @@ impl App {
                     });
                 content = content.push(
                     container_widget(separator)
-                        .height(Length::Fixed(9.0))
+                        .height(Length::Fixed(separator_height))
                         .width(Length::Fill)
                         .align_y(Alignment::Center),
                 );
@@ -1709,7 +1837,11 @@ impl App {
                 text.push(' ');
             }
             text.push_str(&truncate_chars(&item.label, max_chars));
-            let color = if item.enabled { foreground } else { border };
+            let color = if item.enabled {
+                foreground
+            } else {
+                disabled_foreground
+            };
             let enabled = item.enabled;
             let mut row_content = row![
                 text_widget(text).size(font_size).color(color),
@@ -1734,15 +1866,16 @@ impl App {
                 .height(Length::Fixed(item_height))
                 .padding(Padding {
                     top: 0.0,
-                    right: 10.0,
+                    right: item_padding,
                     bottom: 0.0,
-                    left: 10.0,
+                    left: item_padding,
                 })
                 .on_press_maybe(message)
                 .style(move |_theme, status| button::Style {
                     background: Some(
                         match status {
-                            button::Status::Hovered | button::Status::Pressed if enabled => border,
+                            button::Status::Hovered if enabled => hover_background,
+                            button::Status::Pressed if enabled => pressed_background,
                             _ => Color::TRANSPARENT,
                         }
                         .into(),
@@ -1759,17 +1892,18 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                top: 6.0,
-                right: 6.0,
-                bottom: 6.0,
-                left: 6.0,
+                top: menu_padding,
+                right: menu_padding,
+                bottom: menu_padding,
+                left: menu_padding,
             })
             .style(move |_theme| container::Style {
                 background: Some(background.into()),
                 text_color: Some(foreground),
                 border: Border {
                     color: border,
-                    width: 1.0,
+                    width: style.border_width as f32,
+                    radius: Radius::new(style.corner_radius as f32),
                     ..Border::default()
                 },
                 ..container::Style::default()
@@ -1785,41 +1919,37 @@ impl App {
                 for line in self.tooltip_lines(kind) {
                     lines = lines.push(self.label(line));
                 }
-                lines.spacing(2).into()
+                lines.spacing(2).align_x(Alignment::Center).into()
             }
         };
 
         let background = self.config.colors.background;
         let foreground = self.config.colors.foreground;
         let border = self.config.colors.border;
-        let mut tooltip = container_widget(content)
+        let style = self.config.style;
+        container_widget(content)
             .width(Length::Fill)
             .height(Length::Fill)
+            .center_x(Length::Fill)
             .center_y(Length::Fill)
             .padding(Padding {
-                top: 8.0,
-                right: 10.0,
-                bottom: 8.0,
-                left: 10.0,
+                top: style.tooltip_padding_y as f32,
+                right: style.tooltip_padding_x as f32,
+                bottom: style.tooltip_padding_y as f32,
+                left: style.tooltip_padding_x as f32,
             })
             .style(move |_theme| container::Style {
                 background: Some(background.into()),
                 text_color: Some(foreground),
                 border: Border {
                     color: border,
-                    width: 1.0,
+                    width: style.border_width as f32,
+                    radius: Radius::new(style.corner_radius as f32),
                     ..Border::default()
                 },
                 ..container::Style::default()
-            });
-
-        tooltip = if kind == TooltipKind::Clock {
-            tooltip.center_x(Length::Fill)
-        } else {
-            tooltip.align_x(iced::alignment::Horizontal::Left)
-        };
-
-        tooltip.into()
+            })
+            .into()
     }
 
     fn view_calendar_tooltip(&self) -> Element<'_, Message> {
@@ -1964,19 +2094,6 @@ fn month_name(month: u32) -> &'static str {
         12 => "December",
         _ => "",
     }
-}
-
-fn module<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container_widget(content)
-        .height(Length::Fill)
-        .align_y(Alignment::Center)
-        .padding(Padding {
-            top: 2.0,
-            right: 10.0,
-            bottom: 2.0,
-            left: 10.0,
-        })
-        .into()
 }
 
 struct SubInput {

@@ -84,7 +84,34 @@ light = "#F7F7F7"       # alias: accent
 border = "#525252"      # aliases: overlay, muted, dim
 ```
 
-Hex values can be `#RRGGBB`, `#RGB`, or without the leading `#`.
+Colors accept CSS color strings via `csscolorparser`: `#RGB`, `#RRGGBB`,
+`#RGBA`, `#RRGGBBAA`, `rgb()`, `hsl()`, `oklch()`, named colors, and so on.
+
+### Style tokens
+
+```toml
+[style]
+border_width = 1
+corner_radius = 0
+underline_height = 2
+module_padding_x = 10
+module_padding_y = 2
+workspace_padding_x = 8
+workspace_min_width = 24
+tooltip_padding_x = 10
+tooltip_padding_y = 8
+tray_menu_padding = 6
+tray_menu_item_padding = 10
+# hover_background = "#5f5f5f"
+# pressed_background = "#6d6d6d"
+# disabled_foreground = "#525252"
+```
+
+These tokens control bar/module spacing, workspace sizing, tooltip and tray menu
+padding, borders, and rounded corners. If unset, `hover_background` and
+`pressed_background` are derived from `colors.border` using `palette`
+(lightened by 8% and 16%), and `disabled_foreground` defaults to
+`colors.border`. State colors accept the same CSS color syntax.
 
 ### Fonts
 
@@ -107,3 +134,67 @@ height = 28
 output = "DP-1"        # optional; CLI OUTPUT argument takes precedence
 tooltip_delay_ms = 350
 ```
+
+### MPRIS popup
+
+```toml
+[mpris]
+# width = 380              # optional, defaults to font-based width
+# height = 191             # optional, defaults to font-based height
+padding = 12
+show_player = false
+show_album = true
+show_progress = true
+show_controls = true
+close_on_unfocused = false
+```
+
+Controls the popup opened by clicking the MPRIS module. `width`/`height` are
+in pixels and default to a size derived from the font size; `padding` is the
+inner padding. `show_*` toggle the corresponding fields/sections, and
+`close_on_unfocused` closes the popup when it loses keyboard focus.
+
+### Clock
+
+```toml
+[clock]
+format = " %I:%M %p"
+alt_format = " %A | %e %B"
+```
+
+Both use chrono `strftime` format specifiers. Clicking the clock toggles
+between `format` and `alt_format`.
+
+### Audio and network actions
+
+```toml
+[audio]
+volume_step = 1                    # percent per scroll wheel tick (1-100)
+mixer_command = "foot -e wiremix"  # left click on the volume module
+
+[network]
+click_command = "foot -e iwctl"    # left click on the network module
+```
+
+Commands are run through `sh -c`, so arguments and shell syntax are supported.
+
+### Tray
+
+```toml
+[tray]
+icon_size = 13
+spacing = 10
+```
+
+### Intervals
+
+```toml
+[intervals]
+clock_ms = 500
+system_ms = 1000
+network_ms = 3000
+audio_ms = 500
+audio_description_ms = 10000
+```
+
+All intervals are in milliseconds and must be between 50 and 3600000.

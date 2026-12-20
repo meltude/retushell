@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use iced::Color;
+use palette::{FromColor, Hsl, Lighten, Srgb};
 use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../config.example.toml");
@@ -11,6 +12,32 @@ pub const DEFAULT_FONT_FAMILY: &str = "Mononoki Nerd Font Propo";
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 pub const DEFAULT_BAR_HEIGHT: u32 = 28;
 pub const DEFAULT_TOOLTIP_DELAY_MS: u64 = 350;
+pub const DEFAULT_CLOCK_FORMAT: &str = " %I:%M %p";
+pub const DEFAULT_CLOCK_ALT_FORMAT: &str = " %A | %e %B";
+pub const DEFAULT_VOLUME_STEP: u8 = 1;
+pub const DEFAULT_MIXER_COMMAND: &str = "foot -e wiremix";
+pub const DEFAULT_NETWORK_CLICK_COMMAND: &str = "foot -e iwctl";
+pub const DEFAULT_TRAY_ICON_SIZE: u32 = 13;
+pub const DEFAULT_TRAY_SPACING: u32 = 10;
+pub const DEFAULT_CLOCK_INTERVAL_MS: u64 = 500;
+pub const DEFAULT_SYSTEM_INTERVAL_MS: u64 = 1_000;
+pub const DEFAULT_NETWORK_INTERVAL_MS: u64 = 3_000;
+pub const DEFAULT_AUDIO_INTERVAL_MS: u64 = 500;
+pub const DEFAULT_AUDIO_DESCRIPTION_INTERVAL_MS: u64 = 10_000;
+pub const DEFAULT_MPRIS_PADDING: u32 = 12;
+pub const DEFAULT_BORDER_WIDTH: u32 = 1;
+pub const DEFAULT_BORDER_RADIUS: u32 = 0;
+pub const DEFAULT_UNDERLINE_HEIGHT: u32 = 2;
+pub const DEFAULT_MODULE_PADDING_X: u32 = 10;
+pub const DEFAULT_MODULE_PADDING_Y: u32 = 2;
+pub const DEFAULT_WORKSPACE_PADDING_X: u32 = 8;
+pub const DEFAULT_WORKSPACE_MIN_WIDTH: u32 = 24;
+pub const DEFAULT_TOOLTIP_PADDING_X: u32 = 10;
+pub const DEFAULT_TOOLTIP_PADDING_Y: u32 = 8;
+pub const DEFAULT_TRAY_MENU_PADDING: u32 = 6;
+pub const DEFAULT_TRAY_MENU_ITEM_PADDING: u32 = 10;
+const MIN_INTERVAL_MS: u64 = 50;
+const MAX_INTERVAL_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModuleId {
@@ -129,6 +156,168 @@ impl Default for Modules {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClockConfig {
+    pub format: String,
+    pub alt_format: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioConfig {
+    pub volume_step: u8,
+    pub mixer_command: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkConfig {
+    pub click_command: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TrayConfig {
+    pub icon_size: u32,
+    pub spacing: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StyleConfig {
+    pub border_width: u32,
+    pub corner_radius: u32,
+    pub underline_height: u32,
+    pub module_padding_x: u32,
+    pub module_padding_y: u32,
+    pub workspace_padding_x: u32,
+    pub workspace_min_width: u32,
+    pub tooltip_padding_x: u32,
+    pub tooltip_padding_y: u32,
+    pub tray_menu_padding: u32,
+    pub tray_menu_item_padding: u32,
+    pub hover_background: Color,
+    pub pressed_background: Color,
+    pub disabled_foreground: Color,
+}
+
+impl StyleConfig {
+    fn from_colors(colors: Colors) -> Self {
+        Self {
+            border_width: DEFAULT_BORDER_WIDTH,
+            corner_radius: DEFAULT_BORDER_RADIUS,
+            underline_height: DEFAULT_UNDERLINE_HEIGHT,
+            module_padding_x: DEFAULT_MODULE_PADDING_X,
+            module_padding_y: DEFAULT_MODULE_PADDING_Y,
+            workspace_padding_x: DEFAULT_WORKSPACE_PADDING_X,
+            workspace_min_width: DEFAULT_WORKSPACE_MIN_WIDTH,
+            tooltip_padding_x: DEFAULT_TOOLTIP_PADDING_X,
+            tooltip_padding_y: DEFAULT_TOOLTIP_PADDING_Y,
+            tray_menu_padding: DEFAULT_TRAY_MENU_PADDING,
+            tray_menu_item_padding: DEFAULT_TRAY_MENU_ITEM_PADDING,
+            hover_background: lighten_color(colors.border, 0.08),
+            pressed_background: lighten_color(colors.border, 0.16),
+            disabled_foreground: colors.border,
+        }
+    }
+}
+
+impl Default for StyleConfig {
+    fn default() -> Self {
+        Self::from_colors(Colors::default())
+    }
+}
+
+fn lighten_color(color: Color, factor: f32) -> Color {
+    let hsl = Hsl::from_color(Srgb::new(color.r, color.g, color.b));
+    let rgb = Srgb::from_color(hsl.lighten(factor));
+    Color {
+        r: rgb.red.clamp(0.0, 1.0),
+        g: rgb.green.clamp(0.0, 1.0),
+        b: rgb.blue.clamp(0.0, 1.0),
+        a: color.a,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MprisConfig {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub padding: u32,
+    pub show_player: bool,
+    pub show_album: bool,
+    pub show_progress: bool,
+    pub show_controls: bool,
+    pub close_on_unfocused: bool,
+}
+
+impl Default for MprisConfig {
+    fn default() -> Self {
+        Self {
+            width: None,
+            height: None,
+            padding: DEFAULT_MPRIS_PADDING,
+            show_player: false,
+            show_album: true,
+            show_progress: true,
+            show_controls: true,
+            close_on_unfocused: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Intervals {
+    pub clock_ms: u64,
+    pub system_ms: u64,
+    pub network_ms: u64,
+    pub audio_ms: u64,
+    pub audio_description_ms: u64,
+}
+
+impl Default for Intervals {
+    fn default() -> Self {
+        Self {
+            clock_ms: DEFAULT_CLOCK_INTERVAL_MS,
+            system_ms: DEFAULT_SYSTEM_INTERVAL_MS,
+            network_ms: DEFAULT_NETWORK_INTERVAL_MS,
+            audio_ms: DEFAULT_AUDIO_INTERVAL_MS,
+            audio_description_ms: DEFAULT_AUDIO_DESCRIPTION_INTERVAL_MS,
+        }
+    }
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            format: DEFAULT_CLOCK_FORMAT.to_string(),
+            alt_format: DEFAULT_CLOCK_ALT_FORMAT.to_string(),
+        }
+    }
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            volume_step: DEFAULT_VOLUME_STEP,
+            mixer_command: DEFAULT_MIXER_COMMAND.to_string(),
+        }
+    }
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            click_command: DEFAULT_NETWORK_CLICK_COMMAND.to_string(),
+        }
+    }
+}
+
+impl Default for TrayConfig {
+    fn default() -> Self {
+        Self {
+            icon_size: DEFAULT_TRAY_ICON_SIZE,
+            spacing: DEFAULT_TRAY_SPACING,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub output: Option<String>,
     pub height: u32,
@@ -136,6 +325,13 @@ pub struct Config {
     pub font: FontConfig,
     pub colors: Colors,
     pub modules: Modules,
+    pub clock: ClockConfig,
+    pub audio: AudioConfig,
+    pub network: NetworkConfig,
+    pub tray: TrayConfig,
+    pub intervals: Intervals,
+    pub mpris: MprisConfig,
+    pub style: StyleConfig,
 }
 
 impl Default for Config {
@@ -151,6 +347,13 @@ impl Default for Config {
             },
             colors: Colors::default(),
             modules: Modules::default(),
+            clock: ClockConfig::default(),
+            audio: AudioConfig::default(),
+            network: NetworkConfig::default(),
+            tray: TrayConfig::default(),
+            intervals: Intervals::default(),
+            mpris: MprisConfig::default(),
+            style: StyleConfig::default(),
         }
     }
 }
@@ -162,6 +365,13 @@ struct RawConfig {
     font: RawFont,
     colors: RawColors,
     modules: RawModules,
+    clock: RawClock,
+    audio: RawAudio,
+    network: RawNetwork,
+    tray: RawTray,
+    intervals: RawIntervals,
+    mpris: RawMpris,
+    style: RawStyle,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -178,6 +388,78 @@ struct RawFont {
     family: Option<String>,
     size: Option<f32>,
     path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawClock {
+    format: Option<String>,
+    alt_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawAudio {
+    volume_step: Option<u8>,
+    mixer_command: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawNetwork {
+    click_command: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawTray {
+    icon_size: Option<u32>,
+    spacing: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawIntervals {
+    clock_ms: Option<u64>,
+    system_ms: Option<u64>,
+    network_ms: Option<u64>,
+    audio_ms: Option<u64>,
+    audio_description_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawMpris {
+    width: Option<u32>,
+    height: Option<u32>,
+    padding: Option<u32>,
+    show_player: Option<bool>,
+    show_album: Option<bool>,
+    show_progress: Option<bool>,
+    show_controls: Option<bool>,
+    close_on_unfocused: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawStyle {
+    border_width: Option<u32>,
+    corner_radius: Option<u32>,
+    underline_height: Option<u32>,
+    module_padding_x: Option<u32>,
+    module_padding_y: Option<u32>,
+    workspace_padding_x: Option<u32>,
+    workspace_min_width: Option<u32>,
+    tooltip_padding_x: Option<u32>,
+    tooltip_padding_y: Option<u32>,
+    tray_menu_padding: Option<u32>,
+    tray_menu_item_padding: Option<u32>,
+    #[serde(alias = "hover", alias = "hover_bg")]
+    hover_background: Option<String>,
+    #[serde(alias = "pressed", alias = "pressed_bg")]
+    pressed_background: Option<String>,
+    #[serde(alias = "disabled", alias = "disabled_fg")]
+    disabled_foreground: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -310,6 +592,218 @@ pub fn parse(contents: &str) -> Result<Config, String> {
         right: parse_modules(raw.modules.right, &defaults.modules.right, "right")?,
     };
 
+    let clock = ClockConfig {
+        format: parse_clock_format(
+            "clock.format",
+            raw.clock.format,
+            &defaults.clock.format,
+        )?,
+        alt_format: parse_clock_format(
+            "clock.alt_format",
+            raw.clock.alt_format,
+            &defaults.clock.alt_format,
+        )?,
+    };
+
+    let volume_step = raw
+        .audio
+        .volume_step
+        .unwrap_or(defaults.audio.volume_step);
+    if !(1..=100).contains(&volume_step) {
+        return Err(format!(
+            "audio.volume_step must be between 1 and 100 (got {volume_step})"
+        ));
+    }
+    let mixer_command = parse_command(
+        "audio.mixer_command",
+        raw.audio.mixer_command,
+        &defaults.audio.mixer_command,
+    )?;
+    let click_command = parse_command(
+        "network.click_command",
+        raw.network.click_command,
+        &defaults.network.click_command,
+    )?;
+
+    let icon_size = raw.tray.icon_size.unwrap_or(defaults.tray.icon_size);
+    if !(1..=128).contains(&icon_size) {
+        return Err(format!(
+            "tray.icon_size must be between 1 and 128 (got {icon_size})"
+        ));
+    }
+    let spacing = raw.tray.spacing.unwrap_or(defaults.tray.spacing);
+    if spacing > 64 {
+        return Err(format!(
+            "tray.spacing must be between 0 and 64 (got {spacing})"
+        ));
+    }
+
+    let intervals = Intervals {
+        clock_ms: parse_interval(
+            "intervals.clock_ms",
+            raw.intervals.clock_ms,
+            defaults.intervals.clock_ms,
+        )?,
+        system_ms: parse_interval(
+            "intervals.system_ms",
+            raw.intervals.system_ms,
+            defaults.intervals.system_ms,
+        )?,
+        network_ms: parse_interval(
+            "intervals.network_ms",
+            raw.intervals.network_ms,
+            defaults.intervals.network_ms,
+        )?,
+        audio_ms: parse_interval(
+            "intervals.audio_ms",
+            raw.intervals.audio_ms,
+            defaults.intervals.audio_ms,
+        )?,
+        audio_description_ms: parse_interval(
+            "intervals.audio_description_ms",
+            raw.intervals.audio_description_ms,
+            defaults.intervals.audio_description_ms,
+        )?,
+    };
+
+    let mpris_width = raw.mpris.width;
+    if let Some(width) = mpris_width {
+        if !(160..=2000).contains(&width) {
+            return Err(format!(
+                "mpris.width must be between 160 and 2000 (got {width})"
+            ));
+        }
+    }
+    let mpris_height = raw.mpris.height;
+    if let Some(height) = mpris_height {
+        if !(80..=1200).contains(&height) {
+            return Err(format!(
+                "mpris.height must be between 80 and 1200 (got {height})"
+            ));
+        }
+    }
+    let mpris_padding = raw.mpris.padding.unwrap_or(defaults.mpris.padding);
+    if mpris_padding > 64 {
+        return Err(format!(
+            "mpris.padding must be between 0 and 64 (got {mpris_padding})"
+        ));
+    }
+    let mpris = MprisConfig {
+        width: mpris_width,
+        height: mpris_height,
+        padding: mpris_padding,
+        show_player: raw.mpris.show_player.unwrap_or(defaults.mpris.show_player),
+        show_album: raw.mpris.show_album.unwrap_or(defaults.mpris.show_album),
+        show_progress: raw
+            .mpris
+            .show_progress
+            .unwrap_or(defaults.mpris.show_progress),
+        show_controls: raw
+            .mpris
+            .show_controls
+            .unwrap_or(defaults.mpris.show_controls),
+        close_on_unfocused: raw
+            .mpris
+            .close_on_unfocused
+            .unwrap_or(defaults.mpris.close_on_unfocused),
+    };
+
+    let default_style = StyleConfig::from_colors(colors);
+    let style = StyleConfig {
+        border_width: parse_bounded_u32(
+            "style.border_width",
+            raw.style.border_width,
+            default_style.border_width,
+            0,
+            32,
+        )?,
+        corner_radius: parse_bounded_u32(
+            "style.corner_radius",
+            raw.style.corner_radius,
+            default_style.corner_radius,
+            0,
+            64,
+        )?,
+        underline_height: parse_bounded_u32(
+            "style.underline_height",
+            raw.style.underline_height,
+            default_style.underline_height,
+            0,
+            16,
+        )?,
+        module_padding_x: parse_bounded_u32(
+            "style.module_padding_x",
+            raw.style.module_padding_x,
+            default_style.module_padding_x,
+            0,
+            64,
+        )?,
+        module_padding_y: parse_bounded_u32(
+            "style.module_padding_y",
+            raw.style.module_padding_y,
+            default_style.module_padding_y,
+            0,
+            64,
+        )?,
+        workspace_padding_x: parse_bounded_u32(
+            "style.workspace_padding_x",
+            raw.style.workspace_padding_x,
+            default_style.workspace_padding_x,
+            0,
+            64,
+        )?,
+        workspace_min_width: parse_bounded_u32(
+            "style.workspace_min_width",
+            raw.style.workspace_min_width,
+            default_style.workspace_min_width,
+            0,
+            512,
+        )?,
+        tooltip_padding_x: parse_bounded_u32(
+            "style.tooltip_padding_x",
+            raw.style.tooltip_padding_x,
+            default_style.tooltip_padding_x,
+            0,
+            64,
+        )?,
+        tooltip_padding_y: parse_bounded_u32(
+            "style.tooltip_padding_y",
+            raw.style.tooltip_padding_y,
+            default_style.tooltip_padding_y,
+            0,
+            64,
+        )?,
+        tray_menu_padding: parse_bounded_u32(
+            "style.tray_menu_padding",
+            raw.style.tray_menu_padding,
+            default_style.tray_menu_padding,
+            0,
+            64,
+        )?,
+        tray_menu_item_padding: parse_bounded_u32(
+            "style.tray_menu_item_padding",
+            raw.style.tray_menu_item_padding,
+            default_style.tray_menu_item_padding,
+            0,
+            64,
+        )?,
+        hover_background: parse_color(
+            "style.hover_background",
+            raw.style.hover_background,
+            default_style.hover_background,
+        )?,
+        pressed_background: parse_color(
+            "style.pressed_background",
+            raw.style.pressed_background,
+            default_style.pressed_background,
+        )?,
+        disabled_foreground: parse_color(
+            "style.disabled_foreground",
+            raw.style.disabled_foreground,
+            default_style.disabled_foreground,
+        )?,
+    };
+
     Ok(Config {
         output: raw
             .general
@@ -325,7 +819,69 @@ pub fn parse(contents: &str) -> Result<Config, String> {
         },
         colors,
         modules,
+        clock,
+        audio: AudioConfig {
+            volume_step,
+            mixer_command,
+        },
+        network: NetworkConfig { click_command },
+        tray: TrayConfig { icon_size, spacing },
+        intervals,
+        mpris,
+        style,
     })
+}
+
+fn parse_clock_format(
+    key: &str,
+    value: Option<String>,
+    default: &str,
+) -> Result<String, String> {
+    let format = value.unwrap_or_else(|| default.to_string());
+    if format.trim().is_empty() {
+        return Err(format!("{key} must not be empty"));
+    }
+    if chrono::format::StrftimeItems::new(&format)
+        .any(|item| matches!(item, chrono::format::Item::Error))
+    {
+        return Err(format!("{key}: invalid chrono format string `{format}`"));
+    }
+    Ok(format)
+}
+
+fn parse_command(key: &str, value: Option<String>, default: &str) -> Result<String, String> {
+    let command = value.unwrap_or_else(|| default.to_string());
+    let command = command.trim();
+    if command.is_empty() {
+        return Err(format!("{key} must not be empty"));
+    }
+    Ok(command.to_string())
+}
+
+fn parse_interval(key: &str, value: Option<u64>, default: u64) -> Result<u64, String> {
+    let interval = value.unwrap_or(default);
+    if !(MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&interval) {
+        return Err(format!(
+            "{key} must be between {MIN_INTERVAL_MS} and {MAX_INTERVAL_MS} ms (got {interval})"
+        ));
+    }
+    Ok(interval)
+}
+
+fn parse_bounded_u32(
+    key: &str,
+    value: Option<u32>,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> Result<u32, String> {
+    let value = value.unwrap_or(default);
+    if !(min..=max).contains(&value) {
+        return Err(format!(
+            "{key} must be between {min} and {max} (got {value})"
+        ));
+    }
+    Ok(value)
 }
 
 fn leak(value: String) -> &'static str {
@@ -357,33 +913,14 @@ fn parse_color(key: &str, value: Option<String>, default: Color) -> Result<Color
         return Ok(default);
     };
     let value = value.trim();
-    let hex = value.strip_prefix('#').unwrap_or(value);
-    let rgb = match hex.len() {
-        3 => {
-            let mut bytes = [0u8; 3];
-            for (index, character) in hex.chars().enumerate() {
-                let digit = character.to_digit(16).ok_or_else(|| {
-                    format!("{key}: invalid hex color `{value}` (expected #RRGGBB)")
-                })? as u8;
-                bytes[index] = digit * 17;
-            }
-            bytes
-        }
-        6 => {
-            let mut bytes = [0u8; 3];
-            for index in 0..3 {
-                bytes[index] = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
-                    .map_err(|_| format!("{key}: invalid hex color `{value}` (expected #RRGGBB)"))?;
-            }
-            bytes
-        }
-        _ => {
-            return Err(format!(
-                "{key}: invalid hex color `{value}` (expected #RRGGBB)"
-            ));
-        }
-    };
-    Ok(Color::from_rgb8(rgb[0], rgb[1], rgb[2]))
+    let color = csscolorparser::parse(value)
+        .map_err(|_| format!("{key}: invalid CSS color `{value}`"))?;
+    Ok(Color {
+        r: color.r.clamp(0.0, 1.0),
+        g: color.g.clamp(0.0, 1.0),
+        b: color.b.clamp(0.0, 1.0),
+        a: color.a.clamp(0.0, 1.0),
+    })
 }
 
 fn parse_modules(
@@ -457,6 +994,54 @@ mod tests {
             left = ["clock", "sway/workspaces"]
             center = ["window", "mpris"]
             right = ["network", "cpu"]
+
+            [clock]
+            format = "%H:%M"
+            alt_format = "%Y-%m-%d"
+
+            [audio]
+            volume_step = 5
+            mixer_command = "pavucontrol"
+
+            [network]
+            click_command = "nm-connection-editor"
+
+            [tray]
+            icon_size = 16
+            spacing = 6
+
+            [intervals]
+            clock_ms = 250
+            system_ms = 2000
+            network_ms = 5000
+            audio_ms = 750
+            audio_description_ms = 15000
+
+            [mpris]
+            width = 420
+            height = 220
+            padding = 16
+            show_player = true
+            show_album = false
+            show_progress = false
+            show_controls = false
+            close_on_unfocused = true
+
+            [style]
+            border_width = 2
+            corner_radius = 6
+            underline_height = 3
+            module_padding_x = 12
+            module_padding_y = 4
+            workspace_padding_x = 10
+            workspace_min_width = 30
+            tooltip_padding_x = 14
+            tooltip_padding_y = 12
+            tray_menu_padding = 8
+            tray_menu_item_padding = 12
+            hover = "rgb(10, 20, 30)"
+            pressed = "hsl(0, 0%, 50%)"
+            disabled = "rebeccapurple"
             "##,
         )
         .expect("valid config");
@@ -479,6 +1064,46 @@ mod tests {
         assert_eq!(
             config.modules.right,
             vec![ModuleId::Network, ModuleId::Cpu]
+        );
+        assert_eq!(config.clock.format, "%H:%M");
+        assert_eq!(config.clock.alt_format, "%Y-%m-%d");
+        assert_eq!(config.audio.volume_step, 5);
+        assert_eq!(config.audio.mixer_command, "pavucontrol");
+        assert_eq!(config.network.click_command, "nm-connection-editor");
+        assert_eq!(config.tray.icon_size, 16);
+        assert_eq!(config.tray.spacing, 6);
+        assert_eq!(config.intervals.clock_ms, 250);
+        assert_eq!(config.intervals.system_ms, 2000);
+        assert_eq!(config.intervals.network_ms, 5000);
+        assert_eq!(config.intervals.audio_ms, 750);
+        assert_eq!(config.intervals.audio_description_ms, 15000);
+        assert_eq!(config.mpris.width, Some(420));
+        assert_eq!(config.mpris.height, Some(220));
+        assert_eq!(config.mpris.padding, 16);
+        assert!(config.mpris.show_player);
+        assert!(!config.mpris.show_album);
+        assert!(!config.mpris.show_progress);
+        assert!(!config.mpris.show_controls);
+        assert!(config.mpris.close_on_unfocused);
+        assert_eq!(config.style.border_width, 2);
+        assert_eq!(config.style.corner_radius, 6);
+        assert_eq!(config.style.underline_height, 3);
+        assert_eq!(config.style.module_padding_x, 12);
+        assert_eq!(config.style.module_padding_y, 4);
+        assert_eq!(config.style.workspace_padding_x, 10);
+        assert_eq!(config.style.workspace_min_width, 30);
+        assert_eq!(config.style.tooltip_padding_x, 14);
+        assert_eq!(config.style.tooltip_padding_y, 12);
+        assert_eq!(config.style.tray_menu_padding, 8);
+        assert_eq!(config.style.tray_menu_item_padding, 12);
+        assert_eq!(config.style.hover_background, Color::from_rgb8(10, 20, 30));
+        assert_eq!(
+            config.style.pressed_background,
+            Color::from_rgb(0.5, 0.5, 0.5)
+        );
+        assert_eq!(
+            config.style.disabled_foreground,
+            Color::from_rgb8(0x66, 0x33, 0x99)
         );
     }
 
@@ -521,6 +1146,120 @@ mod tests {
         assert_eq!(example.modules.left, defaults.modules.left);
         assert_eq!(example.modules.center, defaults.modules.center);
         assert_eq!(example.modules.right, defaults.modules.right);
+        assert_eq!(example.clock.format, defaults.clock.format);
+        assert_eq!(example.clock.alt_format, defaults.clock.alt_format);
+        assert_eq!(example.audio.volume_step, defaults.audio.volume_step);
+        assert_eq!(example.audio.mixer_command, defaults.audio.mixer_command);
+        assert_eq!(
+            example.network.click_command,
+            defaults.network.click_command
+        );
+        assert_eq!(example.tray.icon_size, defaults.tray.icon_size);
+        assert_eq!(example.tray.spacing, defaults.tray.spacing);
+        assert_eq!(example.intervals.clock_ms, defaults.intervals.clock_ms);
+        assert_eq!(example.intervals.system_ms, defaults.intervals.system_ms);
+        assert_eq!(
+            example.intervals.network_ms,
+            defaults.intervals.network_ms
+        );
+        assert_eq!(example.intervals.audio_ms, defaults.intervals.audio_ms);
+        assert_eq!(
+            example.intervals.audio_description_ms,
+            defaults.intervals.audio_description_ms
+        );
+        assert_eq!(example.mpris.width, defaults.mpris.width);
+        assert_eq!(example.mpris.height, defaults.mpris.height);
+        assert_eq!(example.mpris.padding, defaults.mpris.padding);
+        assert_eq!(example.mpris.show_player, defaults.mpris.show_player);
+        assert_eq!(example.mpris.show_album, defaults.mpris.show_album);
+        assert_eq!(example.mpris.show_progress, defaults.mpris.show_progress);
+        assert_eq!(example.mpris.show_controls, defaults.mpris.show_controls);
+        assert_eq!(
+            example.mpris.close_on_unfocused,
+            defaults.mpris.close_on_unfocused
+        );
+        assert_eq!(example.style, defaults.style);
+    }
+
+    #[test]
+    fn accepts_css_colors_and_derives_state_colors() {
+        let config = parse(
+            r#"
+            [colors]
+            background = "black"
+            foreground = "rgb(255 255 255 / 50%)"
+            border = "hsl(0 0% 32%)"
+
+            [style]
+            hover = "oklch(0.5 0.1 200)"
+            "#,
+        )
+        .expect("valid css colors");
+        assert_eq!(config.colors.background, Color::from_rgb8(0, 0, 0));
+        assert_eq!(config.colors.foreground.r, 1.0);
+        assert_eq!(config.colors.foreground.a, 0.5);
+        assert_eq!(config.colors.border, Color::from_rgb(0.32, 0.32, 0.32));
+        let derived = StyleConfig::from_colors(config.colors);
+        assert!(
+            config.style.hover_background != derived.hover_background,
+            "explicit style.hover should override derived default"
+        );
+        assert_eq!(
+            config.style.pressed_background,
+            derived.pressed_background
+        );
+        assert!(
+            config.style.hover_background.r > 0.0
+                || config.style.hover_background.g > 0.0
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_new_options() {
+        let error = parse("[clock]\nformat = \"%Q\"\n").unwrap_err();
+        assert!(error.contains("clock.format"));
+
+        let error = parse("[audio]\nvolume_step = 0\n").unwrap_err();
+        assert!(error.contains("audio.volume_step"));
+
+        let error = parse("[audio]\nmixer_command = \"  \"\n").unwrap_err();
+        assert!(error.contains("audio.mixer_command"));
+
+        let error = parse("[network]\nclick_command = \"\"\n").unwrap_err();
+        assert!(error.contains("network.click_command"));
+
+        let error = parse("[tray]\nicon_size = 0\n").unwrap_err();
+        assert!(error.contains("tray.icon_size"));
+
+        let error = parse("[tray]\nspacing = 65\n").unwrap_err();
+        assert!(error.contains("tray.spacing"));
+
+        let error = parse("[intervals]\nsystem_ms = 10\n").unwrap_err();
+        assert!(error.contains("intervals.system_ms"));
+
+        let error = parse("[intervals]\naudio_ms = 4000000\n").unwrap_err();
+        assert!(error.contains("intervals.audio_ms"));
+
+        let error = parse("[mpris]\nwidth = 100\n").unwrap_err();
+        assert!(error.contains("mpris.width"));
+
+        let error = parse("[mpris]\nheight = 50\n").unwrap_err();
+        assert!(error.contains("mpris.height"));
+
+        let error = parse("[mpris]\npadding = 65\n").unwrap_err();
+        assert!(error.contains("mpris.padding"));
+
+        let error = parse("[style]\nborder_width = 33\n").unwrap_err();
+        assert!(error.contains("style.border_width"));
+
+        let error = parse("[style]\ncorner_radius = 65\n").unwrap_err();
+        assert!(error.contains("style.corner_radius"));
+
+        let error = parse("[style]\nworkspace_min_width = 513\n").unwrap_err();
+        assert!(error.contains("style.workspace_min_width"));
+
+        let error = parse("[style]\nhover = \"not-a-color\"\n").unwrap_err();
+        assert!(error.contains("style.hover_background"));
     }
 
     #[test]

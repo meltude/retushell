@@ -9,6 +9,7 @@ use futures::channel::mpsc::UnboundedSender;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
+use crate::config::{ClockConfig, Intervals};
 use crate::Message;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,25 +104,30 @@ fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
-pub fn spawn_workers(tx: UnboundedSender<Message>) {
+pub fn spawn_workers(
+    tx: UnboundedSender<Message>,
+    clock: ClockConfig,
+    intervals: Intervals,
+) {
     let tx_clock = tx.clone();
+    let clock_interval_ms = intervals.clock_ms;
     thread::Builder::new()
         .name("clock".into())
-        .spawn(move || clock_worker(tx_clock))
+        .spawn(move || clock_worker(tx_clock, clock, clock_interval_ms))
         .ok();
 
     thread::Builder::new()
         .name("system-stats".into())
-        .spawn(move || system_worker(tx))
+        .spawn(move || system_worker(tx, intervals))
         .ok();
 }
 
-fn clock_worker(tx: UnboundedSender<Message>) {
+fn clock_worker(tx: UnboundedSender<Message>, clock: ClockConfig, interval_ms: u64) {
     let mut last: Option<(String, String)> = None;
     loop {
         let now = Local::now();
-        let main = format!(" {}", now.format("%I:%M %p"));
-        let alt = format!(" {}", now.format("%A | %e %B"));
+        let main = now.format(&clock.format).to_string();
+        let alt = now.format(&clock.alt_format).to_string();
         let current = (main, alt);
         if last.as_ref() != Some(&current) {
             let _ = tx.unbounded_send(Message::Clock {
@@ -131,20 +137,21 @@ fn clock_worker(tx: UnboundedSender<Message>) {
             last = Some(current);
         }
         // Wake often enough to hit the next minute without visible lag.
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(interval_ms));
     }
 }
 
-fn system_worker(tx: UnboundedSender<Message>) {
+fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
     let mut prev_cpu = read_cpu();
     let mut last_cpu: Option<u8> = None;
     let mut last_memory: Option<u8> = None;
     let mut last_network: Option<NetworkInfo> = None;
     let mut iwd = IwdClient::new();
     let mut last_net_stats: Option<(String, u64, u64, Instant)> = None;
-    let mut second: u64 = 0;
+    let mut next_network = Instant::now();
 
     loop {
+        let now = Instant::now();
         let cpu = if let Some((total, idle)) = read_cpu() {
             let usage = prev_cpu.and_then(|(prev_total, prev_idle)| {
                 let total_delta = total.saturating_sub(prev_total);
@@ -179,16 +186,16 @@ fn system_worker(tx: UnboundedSender<Message>) {
             last_memory = Some(0);
         }
 
-        if second % 3 == 0 {
-            let network = read_network(&mut iwd, &mut last_net_stats, Instant::now());
+        if now >= next_network {
+            let network = read_network(&mut iwd, &mut last_net_stats, now);
             if last_network.as_ref() != Some(&network) {
                 let _ = tx.unbounded_send(Message::Network(network.clone()));
                 last_network = Some(network);
             }
+            next_network = now + Duration::from_millis(intervals.network_ms);
         }
 
-        second += 1;
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(intervals.system_ms));
     }
 }
 

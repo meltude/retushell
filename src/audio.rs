@@ -1,8 +1,9 @@
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 
+use crate::config::Intervals;
 use crate::{Message, util};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,18 +36,21 @@ impl AudioState {
     }
 }
 
-pub fn spawn_worker(tx: UnboundedSender<Message>) {
+pub fn spawn_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
     thread::Builder::new()
         .name("pulseaudio".into())
         .spawn(move || {
             let mut last: Option<AudioState> = None;
             let mut description = String::new();
-            let mut tick: u64 = 0;
+            let mut next_description = Instant::now();
             loop {
-                if tick % 20 == 0 {
+                let now = Instant::now();
+                if now >= next_description {
                     if let Some(new_description) = read_sink_description() {
                         description = new_description;
                     }
+                    next_description =
+                        now + Duration::from_millis(intervals.audio_description_ms);
                 }
                 if let Some(state) = read_state(description.clone()) {
                     if last.as_ref() != Some(&state) {
@@ -54,8 +58,7 @@ pub fn spawn_worker(tx: UnboundedSender<Message>) {
                         last = Some(state);
                     }
                 }
-                tick += 1;
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(intervals.audio_ms));
             }
         })
         .ok();
@@ -111,15 +114,19 @@ fn read_sink_description() -> Option<String> {
     node_description.or(device_description)
 }
 
-pub fn step_volume(up: bool) {
-    let step = if up { "1%+" } else { "1%-" };
+pub fn step_volume(up: bool, step: u8) {
+    let step = if up {
+        format!("{step}%+")
+    } else {
+        format!("{step}%-")
+    };
     let _ = util::command("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", step, "-l", "1.0"])
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &step, "-l", "1.0"])
         .status();
 }
 
-pub fn open_mixer() {
-    if let Err(error) = util::command("foot").args(["-e", "wiremix"]).spawn() {
-        eprintln!("retushell: failed to launch foot -e wiremix: {error}");
+pub fn open_mixer(command: &str) {
+    if let Err(error) = util::command("sh").args(["-c", command]).spawn() {
+        eprintln!("retushell: failed to launch `{command}`: {error}");
     }
 }
