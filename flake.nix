@@ -63,6 +63,16 @@
         };
     in
     {
+      homeManagerModules = {
+        retushell = import ./nix/home-manager.nix self;
+        default = self.homeManagerModules.retushell;
+      };
+
+      hjemModules = {
+        retushell = import ./nix/hjem.nix self;
+        default = self.hjemModules.retushell;
+      };
+
       packages = forAllSystems (
         system: pkgs:
         let

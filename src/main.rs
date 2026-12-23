@@ -1,6 +1,7 @@
 mod audio;
 mod compositor_integration;
 mod config;
+mod custom;
 mod mpris;
 mod system;
 mod tray;
@@ -53,6 +54,10 @@ fn main() -> iced_layershell::Result {
             std::process::exit(1);
         }
     };
+    if cli.validate_config {
+        println!("retushell: config is valid");
+        std::process::exit(0);
+    }
 
     let output = cli.output.or_else(|| config.output.clone());
     let start_mode = match &output {
@@ -61,11 +66,11 @@ fn main() -> iced_layershell::Result {
     };
     let app_output = output.clone();
     let app_config = config.clone();
+    let app_config_path = cli.config.clone();
 
     let font_family = config.font.family;
     let font_size = config.font.size;
     let bar_height = config.height;
-    let colors = config.colors;
 
     iced_layershell::disable_clipboard();
 
@@ -91,7 +96,13 @@ fn main() -> iced_layershell::Result {
     };
 
     daemon(
-        move || App::new(app_output.clone(), app_config.clone()),
+        move || {
+            App::new(
+                app_output.clone(),
+                app_config.clone(),
+                app_config_path.clone(),
+            )
+        },
         "retushell",
         App::update,
         App::view,
@@ -101,6 +112,7 @@ fn main() -> iced_layershell::Result {
         // changes or shifts, leaving stray glyph columns behind. Alternating
         // between two visually identical background colors forces a full
         // surface redraw on content updates.
+        let colors = state.config.colors;
         let background_color = if state.render_toggle {
             Color {
                 a: 0.999_999_94,
@@ -122,11 +134,13 @@ fn main() -> iced_layershell::Result {
 struct Cli {
     config: Option<PathBuf>,
     output: Option<String>,
+    validate_config: bool,
 }
 
 fn parse_args() -> Result<Option<Cli>, String> {
     let mut config = None;
     let mut output = None;
+    let mut validate_config = false;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -134,6 +148,9 @@ fn parse_args() -> Result<Option<Cli>, String> {
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(None);
+            }
+            "--validate-config" => {
+                validate_config = true;
             }
             "-c" | "--config" => {
                 let path = args
@@ -156,15 +173,20 @@ fn parse_args() -> Result<Option<Cli>, String> {
         }
     }
 
-    Ok(Some(Cli { config, output }))
+    Ok(Some(Cli {
+        config,
+        output,
+        validate_config,
+    }))
 }
 
 fn usage() -> &'static str {
     "Usage: retushell [OPTIONS] [OUTPUT]
 
 Options:
-  -c, --config <PATH>  Path to config.toml
-  -h, --help           Show this help
+  -c, --config <PATH>   Path to config.toml
+      --validate-config  Validate config and exit
+  -h, --help            Show this help
 
 Without --config, retushell reads $RETUSHELL_CONFIG, then
 $XDG_CONFIG_HOME/retushell/config.toml (~/.config/retushell/config.toml)."
@@ -203,6 +225,8 @@ enum TooltipKind {
     Network,
     Language,
     Pulse,
+    Microphone,
+    Battery,
     Cpu,
     Memory,
 }
@@ -238,10 +262,15 @@ struct App {
     clock_alt: String,
     clock_alt_mode: bool,
     audio: audio::AudioState,
+    microphone: Option<audio::MicrophoneState>,
+    battery: Option<system::BatteryInfo>,
     cpu: u8,
     memory: u8,
     network: system::NetworkInfo,
     mpris: Option<mpris::MprisInfo>,
+    mpris_players: Vec<mpris::MprisInfo>,
+    mpris_selected: Arc<Mutex<Option<String>>>,
+    custom_outputs: Vec<String>,
     tray: Vec<tray::TrayItem>,
     events: Arc<Mutex<Option<UnboundedReceiver<Message>>>>,
     sender: UnboundedSender<Message>,
@@ -267,13 +296,25 @@ enum Message {
     Cpu(u8),
     Memory(u8),
     Network(system::NetworkInfo),
+    Battery(Option<system::BatteryInfo>),
     Audio(audio::AudioState),
-    Mpris(Option<mpris::MprisInfo>),
+    Microphone(Option<audio::MicrophoneState>),
+    Mpris {
+        current: Option<mpris::MprisInfo>,
+        players: Vec<mpris::MprisInfo>,
+    },
+    Custom(usize, String),
     Tray(Vec<tray::TrayItem>),
     WorkspaceClicked(String),
     ClockToggle,
     PulseClick,
     PulseScroll(bool),
+    MicrophoneClick,
+    MicrophoneScroll(bool),
+    BatteryClick,
+    CpuClick,
+    MemoryClick,
+    CustomClick(usize),
     NetworkClick,
     TrayPrimary(String, String),
     TraySecondary(String, String),
@@ -288,6 +329,11 @@ enum Message {
     MprisToggle,
     MprisClose,
     MprisControl(String, mpris::MprisAction),
+    MprisSelect(String),
+    MprisSeek(f32),
+    MprisShuffle,
+    MprisLoop,
+    ConfigReloaded(Result<Config, String>),
     EscapePressed(iced::window::Id),
     WindowUnfocused(iced::window::Id),
     TrayMenuLoaded(
@@ -302,13 +348,19 @@ enum Message {
 }
 
 impl App {
-    fn new(bar_output: Option<String>, config: Config) -> Self {
+    fn new(bar_output: Option<String>, config: Config, explicit_config: Option<PathBuf>) -> Self {
         let (tx, rx) = unbounded();
+        let mpris_selected = Arc::new(Mutex::new(None));
         compositor_integration::spawn_worker(tx.clone());
         system::spawn_workers(tx.clone(), config.clock.clone(), config.intervals);
         audio::spawn_worker(tx.clone(), config.intervals);
-        mpris::spawn_worker(tx.clone());
+        mpris::spawn_worker(tx.clone(), mpris_selected.clone());
         tray::spawn_worker(tx.clone());
+        custom::spawn_workers(tx.clone(), &config.custom);
+        if let Some(path) = config::resolve_config_path(explicit_config.as_deref()) {
+            spawn_config_watcher(tx.clone(), explicit_config.clone(), path);
+        }
+        let custom_count = config.custom.len();
         let sender = tx.clone();
         drop(tx);
 
@@ -328,10 +380,15 @@ impl App {
                 muted: false,
                 description: String::new(),
             },
+            microphone: None,
+            battery: None,
             cpu: 0,
             memory: 0,
             network: system::NetworkInfo::default(),
             mpris: None,
+            mpris_players: Vec::new(),
+            mpris_selected,
+            custom_outputs: vec![String::new(); custom_count],
             tray: Vec::new(),
             events: Arc::new(Mutex::new(Some(rx))),
             sender,
@@ -386,8 +443,23 @@ impl App {
                 self.audio = audio;
                 self.render_toggle = !self.render_toggle;
             }
-            Message::Mpris(mpris) => {
-                self.mpris = mpris;
+            Message::Microphone(microphone) => {
+                self.microphone = microphone;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Battery(battery) => {
+                self.battery = battery;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Mpris { current, players } => {
+                self.mpris = current;
+                self.mpris_players = players;
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::Custom(index, text) => {
+                if let Some(slot) = self.custom_outputs.get_mut(index) {
+                    *slot = text;
+                }
                 self.render_toggle = !self.render_toggle;
             }
             Message::Tray(tray) => {
@@ -411,15 +483,41 @@ impl App {
                 let step = self.config.audio.volume_step;
                 std::thread::spawn(move || audio::step_volume(up, step));
             }
+            Message::MicrophoneClick => {
+                std::thread::spawn(audio::toggle_microphone_mute);
+            }
+            Message::MicrophoneScroll(up) => {
+                let step = self.config.audio.volume_step;
+                std::thread::spawn(move || audio::step_microphone_volume(up, step));
+            }
+            Message::BatteryClick => {
+                if let Some(command) = self.config.battery.click_command.clone() {
+                    spawn_shell(command);
+                }
+            }
+            Message::CpuClick => {
+                if let Some(command) = self.config.cpu.click_command.clone() {
+                    spawn_shell(command);
+                }
+            }
+            Message::MemoryClick => {
+                if let Some(command) = self.config.memory.click_command.clone() {
+                    spawn_shell(command);
+                }
+            }
+            Message::CustomClick(index) => {
+                if let Some(command) = self
+                    .config
+                    .custom
+                    .get(index)
+                    .and_then(|module| module.click_command.clone())
+                {
+                    spawn_shell(command);
+                }
+            }
             Message::NetworkClick => {
                 let command = self.config.network.click_command.clone();
-                std::thread::spawn(move || {
-                    if let Err(error) =
-                        util::command("sh").args(["-c", command.as_str()]).spawn()
-                    {
-                        eprintln!("retushell: failed to launch `{command}`: {error}");
-                    }
-                });
+                spawn_shell(command);
             }
             Message::TrayPrimary(service, path) => {
                 tray::activate(service, path, tray::TrayClick::Primary);
@@ -591,6 +689,106 @@ impl App {
                 }
                 std::thread::spawn(move || mpris::control(bus_name, action));
             }
+            Message::MprisSelect(bus_name) => {
+                if let Ok(mut selected) = self.mpris_selected.lock() {
+                    *selected = Some(bus_name.clone());
+                }
+                if let Some(player) = self
+                    .mpris_players
+                    .iter()
+                    .find(|player| player.bus_name == bus_name)
+                    .cloned()
+                {
+                    self.mpris = Some(player);
+                }
+                self.render_toggle = !self.render_toggle;
+            }
+            Message::MprisSeek(fraction) => {
+                let Some(info) = self.mpris.as_ref() else {
+                    return Task::none();
+                };
+                let bus_name = info.bus_name.clone();
+                let Some(track_id) = info.track_id.clone() else {
+                    return Task::none();
+                };
+                let Some(length) = info.length_us else {
+                    return Task::none();
+                };
+                if !info.can_control || length <= 0 {
+                    return Task::none();
+                }
+                let position_us =
+                    (fraction.clamp(0.0, 1.0) as f64 * length as f64).round() as i64;
+                if let Some(info) = self.mpris.as_mut() {
+                    info.position_us = position_us;
+                }
+                self.render_toggle = !self.render_toggle;
+                std::thread::spawn(move || mpris::seek(bus_name, track_id, position_us));
+            }
+            Message::MprisShuffle => {
+                let Some(info) = self.mpris.as_ref() else {
+                    return Task::none();
+                };
+                let bus_name = info.bus_name.clone();
+                let shuffle = !info.shuffle.unwrap_or(false);
+                if let Some(info) = self.mpris.as_mut() {
+                    info.shuffle = Some(shuffle);
+                }
+                self.render_toggle = !self.render_toggle;
+                std::thread::spawn(move || mpris::set_shuffle(bus_name, shuffle));
+            }
+            Message::MprisLoop => {
+                let Some(info) = self.mpris.as_ref() else {
+                    return Task::none();
+                };
+                let bus_name = info.bus_name.clone();
+                let next = match info.loop_status.as_deref() {
+                    Some("None") => "Track",
+                    Some("Track") => "Playlist",
+                    _ => "None",
+                }
+                .to_string();
+                if let Some(info) = self.mpris.as_mut() {
+                    info.loop_status = Some(next.clone());
+                }
+                self.render_toggle = !self.render_toggle;
+                std::thread::spawn(move || mpris::set_loop_status(bus_name, next));
+            }
+            Message::ConfigReloaded(result) => match result {
+                Ok(config) => {
+                    let restart = config.height != self.config.height
+                        || config.output != self.config.output
+                        || config.font.family != self.config.font.family
+                        || config.font.size != self.config.font.size
+                        || config.font.path != self.config.font.path
+                        || config.intervals.clock_ms != self.config.intervals.clock_ms
+                        || config.intervals.system_ms != self.config.intervals.system_ms
+                        || config.intervals.network_ms != self.config.intervals.network_ms
+                        || config.intervals.audio_ms != self.config.intervals.audio_ms
+                        || config.intervals.audio_description_ms
+                            != self.config.intervals.audio_description_ms
+                        || config.custom.len() != self.config.custom.len()
+                        || config.custom.iter().zip(&self.config.custom).any(|(a, b)| {
+                            a.name != b.name
+                                || a.command != b.command
+                                || a.interval_ms != b.interval_ms
+                                || a.click_command != b.click_command
+                        });
+                    if restart {
+                        eprintln!(
+                            "retushell: some config changes (output, font, height, intervals, custom workers) require restarting retushell"
+                        );
+                    }
+                    self.config = config;
+                    let custom_count = self.config.custom.len();
+                    self.custom_outputs.resize(custom_count, String::new());
+                    self.render_toggle = !self.render_toggle;
+                    eprintln!("retushell: config reloaded");
+                }
+                Err(error) => {
+                    eprintln!("retushell: config reload failed: {error}");
+                }
+            },
             Message::EscapePressed(window) => {
                 if self.mpris_popup == Some(window) {
                     if let Some(task) = self.close_mpris_popup() {
@@ -748,6 +946,7 @@ impl App {
 
     fn module_width(&self, module: ModuleId) -> f32 {
         let char_width = (self.config.font.size * 0.615).max(6.0);
+        let padding = 2.0 * self.config.style.module_padding_x as f32;
         match module {
             ModuleId::Workspaces => {
                 let active_output = self.bar_output.clone().or_else(|| {
@@ -775,7 +974,7 @@ impl App {
                 .mpris
                 .as_ref()
                 .and_then(|mpris| mpris.label())
-                .map(|label| self.text_width(&label) + 20.0)
+                .map(|label| self.text_width(&label) + padding)
                 .unwrap_or(0.0),
             ModuleId::Window => self
                 .window_title
@@ -796,11 +995,21 @@ impl App {
                 } else {
                     &self.clock_main
                 };
-                self.text_width(text) + 20.0
+                self.text_width(text) + padding
             }
-            ModuleId::Pulseaudio => self.text_width(&self.audio.label()) + 20.0,
-            ModuleId::Cpu => self.text_width(&format!("{}% ", self.cpu)) + 20.0,
-            ModuleId::Memory => self.text_width(&format!("{}% ", self.memory)) + 20.0,
+            ModuleId::Pulseaudio => self.text_width(&self.audio.label()) + padding,
+            ModuleId::Microphone => self
+                .microphone
+                .as_ref()
+                .map(|microphone| self.text_width(&microphone.label()) + padding)
+                .unwrap_or(0.0),
+            ModuleId::Battery => self
+                .battery
+                .as_ref()
+                .map(|battery| self.text_width(&battery.label()) + padding)
+                .unwrap_or(0.0),
+            ModuleId::Cpu => self.text_width(&format!("{}% ", self.cpu)) + padding,
+            ModuleId::Memory => self.text_width(&format!("{}% ", self.memory)) + padding,
             ModuleId::Tray => {
                 let count = self.tray.iter().filter(|item| item.icon.is_some()).count();
                 if count == 0 {
@@ -810,11 +1019,17 @@ impl App {
                     let spacing = self.config.tray.spacing as f32;
                     count as f32 * icon_size
                         + (count.saturating_sub(1)) as f32 * spacing
-                        + 20.0
+                        + padding
                 }
             }
-            ModuleId::Network => self.text_width(self.network.kind.icon()) + 20.0,
-            ModuleId::Language => self.text_width(&self.language) + 20.0,
+            ModuleId::Network => self.text_width(self.network.kind.icon()) + padding,
+            ModuleId::Language => self.text_width(&self.language) + padding,
+            ModuleId::Custom(index) => self
+                .custom_outputs
+                .get(index)
+                .filter(|output| !output.is_empty())
+                .map(|output| self.text_width(output) + padding)
+                .unwrap_or(0.0),
         }
     }
 
@@ -949,7 +1164,20 @@ impl App {
             if !mpris.show_controls {
                 height = height.saturating_sub(control_height + 10);
             }
-            height + mpris.padding * 2
+            if mpris.show_art
+                && self
+                    .mpris
+                    .as_ref()
+                    .and_then(|info| info.art_url.as_deref())
+                    .and_then(art_url_to_path)
+                    .is_some()
+            {
+                height += mpris.art_size.saturating_sub(3 * line_height);
+            }
+            if mpris.show_player_picker && self.mpris_players.len() > 1 {
+                height += line_height + 6;
+            }
+            height + 2 * mpris.padding
         });
         (width, height)
     }
@@ -966,9 +1194,37 @@ impl App {
                 }
             }
             TooltipKind::Pulse => vec![self.audio.tooltip()],
+            TooltipKind::Microphone => self
+                .microphone
+                .as_ref()
+                .map(|microphone| vec![microphone.tooltip()])
+                .unwrap_or_else(|| vec!["No microphone".to_string()]),
+            TooltipKind::Battery => self
+                .battery
+                .as_ref()
+                .map(|battery| battery.tooltip_lines())
+                .unwrap_or_else(|| vec!["No battery".to_string()]),
             TooltipKind::Cpu => vec![format!("CPU usage: {}%", self.cpu)],
             TooltipKind::Memory => vec![format!("Memory usage: {}%", self.memory)],
         }
+    }
+
+    fn wrapped_tooltip_lines(&self, kind: TooltipKind) -> Vec<String> {
+        let style = self.config.style;
+        let char_width = (self.config.font.size * 0.6).max(6.0);
+        let inner_width = style
+            .tooltip_max_width
+            .saturating_sub(2 * style.tooltip_padding_x + 2 * style.border_width + 4)
+            .max(40);
+        let max_chars = ((inner_width as f32 / char_width).floor() as usize).max(4);
+        let mut wrapped = Vec::new();
+        for line in self.tooltip_lines(kind) {
+            wrap_line(&line, max_chars, &mut wrapped);
+        }
+        if wrapped.is_empty() {
+            wrapped.push(String::new());
+        }
+        wrapped
     }
 
     fn tooltip_size(&self, kind: TooltipKind) -> (u32, u32) {
@@ -986,20 +1242,18 @@ impl App {
                 (width, height)
             }
             _ => {
-                let lines = self.tooltip_lines(kind);
+                let lines = self.wrapped_tooltip_lines(kind);
                 let max_chars = lines
                     .iter()
                     .map(|line| line.chars().count())
                     .max()
                     .unwrap_or(1);
                 let char_width = (self.config.font.size * 0.6).max(6.0);
-                // inner padding + border + a small 4px safety margin; keeping
-                // this tight avoids trailing empty space after short tooltip
-                // lines (cpu/memory/volume).
                 let width = ((max_chars as f32 * char_width).ceil() as u32
                     + 2 * style.tooltip_padding_x
                     + 2 * style.border_width
                     + 4)
+                    .min(style.tooltip_max_width)
                     .max(44);
                 let line_height = (self.config.font.size * 1.46).ceil() as u32;
                 let height =
@@ -1303,18 +1557,62 @@ impl App {
                     .on_exit(Message::TooltipExit(TooltipKind::Pulse))
                     .into(),
             ),
-            ModuleId::Cpu => Some(
-                mouse_area(self.module(self.label(format!("{}% ", self.cpu))))
+            ModuleId::Microphone => self.microphone.as_ref().map(|microphone| {
+                mouse_area(self.module(self.label(microphone.label())))
+                    .on_press(Message::MicrophoneClick)
+                    .on_scroll(|delta| {
+                        let up = match delta {
+                            ScrollDelta::Lines { y, .. } => y > 0.0,
+                            ScrollDelta::Pixels { y, .. } => y > 0.0,
+                        };
+                        Message::MicrophoneScroll(up)
+                    })
+                    .on_enter(Message::TooltipEnter(TooltipKind::Microphone))
+                    .on_exit(Message::TooltipExit(TooltipKind::Microphone))
+                    .into()
+            }),
+            ModuleId::Battery => self.battery.as_ref().map(|battery| {
+                let color = if battery.status == "Charging" {
+                    self.config.colors.foreground
+                } else if battery.capacity <= self.config.battery.critical {
+                    self.config.style.urgent_foreground
+                } else if battery.capacity <= self.config.battery.warning {
+                    self.config.colors.light
+                } else {
+                    self.config.colors.foreground
+                };
+                let area = mouse_area(self.module(self.label_color(battery.label(), color)))
+                    .on_enter(Message::TooltipEnter(TooltipKind::Battery))
+                    .on_exit(Message::TooltipExit(TooltipKind::Battery));
+                let area = if self.config.battery.click_command.is_some() {
+                    area.on_press(Message::BatteryClick)
+                } else {
+                    area
+                };
+                area.into()
+            }),
+            ModuleId::Cpu => {
+                let area = mouse_area(self.module(self.label(format!("{}% ", self.cpu))))
                     .on_enter(Message::TooltipEnter(TooltipKind::Cpu))
-                    .on_exit(Message::TooltipExit(TooltipKind::Cpu))
-                    .into(),
-            ),
-            ModuleId::Memory => Some(
-                mouse_area(self.module(self.label(format!("{}% ", self.memory))))
+                    .on_exit(Message::TooltipExit(TooltipKind::Cpu));
+                let area = if self.config.cpu.click_command.is_some() {
+                    area.on_press(Message::CpuClick)
+                } else {
+                    area
+                };
+                Some(area.into())
+            }
+            ModuleId::Memory => {
+                let area = mouse_area(self.module(self.label(format!("{}% ", self.memory))))
                     .on_enter(Message::TooltipEnter(TooltipKind::Memory))
-                    .on_exit(Message::TooltipExit(TooltipKind::Memory))
-                    .into(),
-            ),
+                    .on_exit(Message::TooltipExit(TooltipKind::Memory));
+                let area = if self.config.memory.click_command.is_some() {
+                    area.on_press(Message::MemoryClick)
+                } else {
+                    area
+                };
+                Some(area.into())
+            }
             ModuleId::Tray => self.view_tray(),
             ModuleId::Network => Some(
                 mouse_area(self.module(self.label(self.network.kind.icon().to_string())))
@@ -1329,6 +1627,25 @@ impl App {
                     .on_exit(Message::TooltipExit(TooltipKind::Language))
                     .into(),
             ),
+            ModuleId::Custom(index) => {
+                let output = self.custom_outputs.get(index)?.clone();
+                if output.is_empty() {
+                    return None;
+                }
+                let area = mouse_area(self.module(self.label(output)));
+                let area = if self
+                    .config
+                    .custom
+                    .get(index)
+                    .and_then(|module| module.click_command.as_ref())
+                    .is_some()
+                {
+                    area.on_press(Message::CustomClick(index))
+                } else {
+                    area
+                };
+                Some(area.into())
+            }
         }
     }
 
@@ -1345,6 +1662,7 @@ impl App {
         let style = self.config.style;
         let hover_background = style.hover_background;
         let pressed_background = style.pressed_background;
+        let urgent_foreground = style.urgent_foreground;
         let char_width = (self.config.font.size * 0.615).max(6.0);
 
         let workspace_buttons: Vec<Element<'_, Message>> = self
@@ -1357,6 +1675,7 @@ impl App {
             })
             .map(|workspace| {
                 let focused = workspace.focused;
+                let urgent = workspace.urgent;
                 // Iced has no intrinsic shrink-wrap for a fill-width underline;
                 // size workspace buttons explicitly like waybar's padded labels.
                 let chars = workspace.name.chars().count().max(1) as f32;
@@ -1366,18 +1685,23 @@ impl App {
                     .width(Length::Fill)
                     .height(Length::Fixed(style.underline_height as f32))
                     .style(move |_theme| container::Style {
-                        background: Some(if focused {
+                        background: Some(if urgent {
+                            urgent_foreground.into()
+                        } else if focused {
                             foreground.into()
                         } else {
                             Color::TRANSPARENT.into()
                         }),
                         ..container::Style::default()
                     });
-                let label = container_widget(self.label(workspace.name.clone()))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill);
+                let label_color = if urgent { urgent_foreground } else { foreground };
+                let label = container_widget(
+                    self.label_color(workspace.name.clone(), label_color),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill);
                 let button = button_widget(
                     container_widget(column![label, underline])
                         .width(Length::Fill)
@@ -1471,6 +1795,7 @@ impl App {
         &self,
         icon: &'static str,
         enabled: bool,
+        active: bool,
         message: Option<Message>,
     ) -> Element<'static, Message> {
         let foreground = self.config.colors.foreground;
@@ -1495,6 +1820,7 @@ impl App {
                     match status {
                         button::Status::Hovered if enabled => hover_background,
                         button::Status::Pressed if enabled => pressed_background,
+                        _ if active && enabled => border,
                         _ => Color::TRANSPARENT,
                     }
                     .into(),
@@ -1520,6 +1846,8 @@ impl App {
         let font_size = self.config.font.size;
         let mpris_config = self.config.mpris;
         let style = self.config.style;
+        let hover_background = style.hover_background;
+        let pressed_background = style.pressed_background;
         let (popup_width, _) = self.mpris_popup_size();
         let inner_width = (popup_width as f32 - 2.0 * mpris_config.padding as f32).max(40.0);
         let max_chars = |size: f32| -> usize {
@@ -1588,8 +1916,6 @@ impl App {
                     Some(length) => (position_us as f32 / length as f32).clamp(0.0, 1.0),
                     None => 0.0,
                 };
-                let filled_width = inner_width * progress;
-                let remaining_width = (inner_width - filled_width).max(0.0);
                 let progress_color = if info.status == "Playing" {
                     light
                 } else if info.status == "Paused" {
@@ -1597,24 +1923,29 @@ impl App {
                 } else {
                     border
                 };
-                let progress_bar = row![
-                    container_widget(Space::new())
-                        .width(Length::Fixed(filled_width))
-                        .height(6)
+                let segments = 32usize;
+                let mut progress_bar = row![].height(6).width(Length::Fill);
+                for index in 0..segments {
+                    let filled = progress >= (index as f32 + 0.5) / segments as f32;
+                    let segment_color = if filled { progress_color } else { border };
+                    let segment = container_widget(Space::new())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(6.0))
                         .style(move |_theme| container::Style {
-                            background: Some(progress_color.into()),
+                            background: Some(segment_color.into()),
                             ..container::Style::default()
-                        }),
-                    container_widget(Space::new())
-                        .width(Length::Fixed(remaining_width))
-                        .height(6)
-                        .style(move |_theme| container::Style {
-                            background: Some(border.into()),
-                            ..container::Style::default()
-                        }),
-                ]
-                .height(6)
-                .width(Length::Fill);
+                        });
+                    let segment: Element<'_, Message> =
+                        if info.can_control && length_us.is_some() {
+                            let fraction = (index as f32 + 0.5) / segments as f32;
+                            mouse_area(segment)
+                                .on_press(Message::MprisSeek(fraction))
+                                .into()
+                        } else {
+                            segment.into()
+                        };
+                    progress_bar = progress_bar.push(segment);
+                }
 
                 let time_text = match length_us {
                     Some(length) => format!("{} / {}", format_time(position_us), format_time(length)),
@@ -1639,10 +1970,11 @@ impl App {
                 } else {
                     "󰐊"
                 };
-                let controls = row![
+                let mut controls = row![
                     self.control_button(
                         "󰒮",
                         can_previous,
+                        false,
                         Some(Message::MprisControl(
                             info.bus_name.clone(),
                             mpris::MprisAction::Previous
@@ -1651,6 +1983,7 @@ impl App {
                     self.control_button(
                         play_icon,
                         can_play_pause,
+                        false,
                         Some(Message::MprisControl(
                             info.bus_name.clone(),
                             mpris::MprisAction::PlayPause
@@ -1659,6 +1992,7 @@ impl App {
                     self.control_button(
                         "󰒭",
                         can_next,
+                        false,
                         Some(Message::MprisControl(
                             info.bus_name.clone(),
                             mpris::MprisAction::Next
@@ -1667,6 +2001,29 @@ impl App {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center);
+                if mpris_config.show_shuffle_loop {
+                    if let Some(shuffle) = info.shuffle {
+                        controls = controls.push(self.control_button(
+                            "󰒝",
+                            info.can_control,
+                            shuffle,
+                            Some(Message::MprisShuffle),
+                        ));
+                    }
+                    if let Some(loop_status) = &info.loop_status {
+                        let (icon, active) = match loop_status.as_str() {
+                            "Track" => ("󰑡", true),
+                            "Playlist" => ("󰑣", true),
+                            _ => ("󰑖", false),
+                        };
+                        controls = controls.push(self.control_button(
+                            icon,
+                            info.can_control,
+                            active,
+                            Some(Message::MprisLoop),
+                        ));
+                    }
+                }
 
                 let status_text = if mpris_config.show_player && !info.player.is_empty() {
                     let player = truncate_chars(
@@ -1681,6 +2038,35 @@ impl App {
                 } else {
                     format!("{} {}", info.status_icon(), info.status_label())
                 };
+                let mut track_info = column![
+                    text_widget(title_text).size(font_size + 2.0).color(title_color),
+                    self.label_color(artist_text, foreground),
+                ];
+                if mpris_config.show_album {
+                    track_info = track_info.push(self.label_color(album_text, border));
+                }
+                let art_path = if mpris_config.show_art {
+                    info.art_url.as_deref().and_then(art_url_to_path)
+                } else {
+                    None
+                };
+                let track_info: Element<'_, Message> = match art_path {
+                    Some(path) => {
+                        let art_size = Length::Fixed(mpris_config.art_size as f32);
+                        row![
+                            image(image::Handle::from_path(path))
+                                .width(art_size)
+                                .height(art_size)
+                                .content_fit(ContentFit::Contain),
+                            Space::new().width(Length::Fixed(10.0)),
+                            track_info,
+                        ]
+                        .align_y(Alignment::Center)
+                        .into()
+                    }
+                    None => track_info.into(),
+                };
+
                 let mut content = column![
                     row![
                         self.label_color(status_text, status_color),
@@ -1688,13 +2074,53 @@ impl App {
                         close,
                     ]
                     .align_y(Alignment::Center),
-                    Space::new().height(Length::Fixed(8.0)),
-                    text_widget(title_text).size(font_size + 2.0).color(title_color),
-                    self.label_color(artist_text, foreground),
                 ];
-                if mpris_config.show_album {
-                    content = content.push(self.label_color(album_text, border));
+                if mpris_config.show_player_picker && self.mpris_players.len() > 1 {
+                    let mut picker = row![].spacing(6).align_y(Alignment::Center);
+                    for player in &self.mpris_players {
+                        let selected = player.bus_name == info.bus_name;
+                        let label = truncate_chars(&player.player, 14);
+                        let button = button_widget(
+                            text_widget(label)
+                                .size((font_size - 1.0).max(10.0))
+                                .color(if selected { light } else { foreground }),
+                        )
+                        .padding(Padding {
+                            top: 3.0,
+                            right: 8.0,
+                            bottom: 3.0,
+                            left: 8.0,
+                        })
+                        .on_press(Message::MprisSelect(player.bus_name.clone()))
+                        .style(move |_theme, status| button::Style {
+                            background: Some(
+                                match status {
+                                    button::Status::Hovered => hover_background,
+                                    button::Status::Pressed => pressed_background,
+                                    _ if selected => border,
+                                    _ => Color::TRANSPARENT,
+                                }
+                                .into(),
+                            ),
+                            text_color: if selected { light } else { foreground },
+                            border: Border {
+                                color: border,
+                                width: style.border_width as f32,
+                                radius: Radius::new(style.corner_radius as f32),
+                                ..Border::default()
+                            },
+                            shadow: Shadow::default(),
+                            snap: true,
+                        });
+                        picker = picker.push(button);
+                    }
+                    content = content
+                        .push(Space::new().height(Length::Fixed(6.0)))
+                        .push(picker);
                 }
+                content = content
+                    .push(Space::new().height(Length::Fixed(8.0)))
+                    .push(track_info);
                 if mpris_config.show_progress {
                     content = content
                         .push(Space::new().height(Length::Fixed(8.0)))
@@ -1916,7 +2342,7 @@ impl App {
             TooltipKind::Clock => self.view_calendar_tooltip(),
             _ => {
                 let mut lines = column![];
-                for line in self.tooltip_lines(kind) {
+                for line in self.wrapped_tooltip_lines(kind) {
                     lines = lines.push(self.label(line));
                 }
                 lines.spacing(2).align_x(Alignment::Center).into()
@@ -2025,6 +2451,108 @@ impl App {
         ]
         .into()
     }
+}
+
+fn spawn_shell(command: String) {
+    std::thread::spawn(move || {
+        if let Err(error) = util::command("sh").args(["-c", command.as_str()]).spawn() {
+            eprintln!("retushell: failed to launch `{command}`: {error}");
+        }
+    });
+}
+
+fn spawn_config_watcher(
+    tx: UnboundedSender<Message>,
+    explicit_config: Option<PathBuf>,
+    path: PathBuf,
+) {
+    std::thread::Builder::new()
+        .name("config-watcher".into())
+        .spawn(move || {
+            let modified = |path: &PathBuf| {
+                std::fs::metadata(path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+            };
+            let mut last = modified(&path);
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let current = modified(&path);
+                if current != last {
+                    last = current;
+                    let result = config::load(explicit_config.as_deref());
+                    let _ = tx.unbounded_send(Message::ConfigReloaded(result));
+                }
+            }
+        })
+        .ok();
+}
+
+fn wrap_line(line: &str, max_chars: usize, out: &mut Vec<String>) {
+    if line.chars().count() <= max_chars {
+        out.push(line.to_string());
+        return;
+    }
+    if line.trim().is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut current = String::new();
+    for word in line.split_whitespace() {
+        let word_len = word.chars().count();
+        if word_len > max_chars {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            let mut chunk = String::new();
+            for character in word.chars() {
+                chunk.push(character);
+                if chunk.chars().count() >= max_chars {
+                    out.push(std::mem::take(&mut chunk));
+                }
+            }
+            current = chunk;
+            continue;
+        }
+        let needed = if current.is_empty() {
+            word_len
+        } else {
+            current.chars().count() + 1 + word_len
+        };
+        if needed > max_chars {
+            out.push(std::mem::take(&mut current));
+            current.push_str(word);
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+}
+
+fn art_url_to_path(url: &str) -> Option<PathBuf> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return None;
+    }
+    let raw = url.strip_prefix("file://").unwrap_or(url);
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut chars = raw.bytes();
+    while let Some(byte) = chars.next() {
+        if byte == b'%' {
+            let hi = chars.next()?;
+            let lo = chars.next()?;
+            let value = u8::from_str_radix(std::str::from_utf8(&[hi, lo]).ok()?, 16).ok()?;
+            bytes.push(value);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    let path = PathBuf::from(String::from_utf8(bytes).ok()?);
+    path.is_file().then_some(path)
 }
 
 fn app_event(

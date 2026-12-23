@@ -69,10 +69,30 @@ right = ["mode", "clock", "pulseaudio", "cpu", "memory", "tray", "network", "lan
 ```
 
 Supported modules: `workspaces`, `mpris`, `window`, `mode`, `clock`,
-`pulseaudio`, `cpu`, `memory`, `tray`, `network`, `language`. Waybar-style
+`pulseaudio`, `microphone`, `battery`, `cpu`, `memory`, `tray`, `network`,
+`language`, plus any `[custom.<name>]` module as `custom.<name>`. Waybar-style
 names (`sway/workspaces`, `sway/window`, `sway/mode`, `sway/language`) are
-accepted as aliases. Hidden modules (no MPRIS player, default Sway mode, empty
-tray, no focused window) collapse without leaving gaps.
+accepted as aliases; `mic`/`bat` are short aliases for microphone/battery.
+Hidden modules (no MPRIS player, default Sway mode, empty tray, no focused
+window, no battery/microphone) collapse without leaving gaps.
+
+Urgent Sway workspaces use `style.urgent_foreground`.
+
+### Custom modules
+
+Define any number of custom modules in `[custom.<name>]` and reference them as
+`custom.<name>` (or `custom:<name>`) in the module lists:
+
+```toml
+[custom.weather]
+command = "curl -s 'wttr.in/?format=1'"
+interval_ms = 600000
+click_command = "foot -e 'curl wttr.in'"
+```
+
+The command runs through `sh -c`; its first non-empty stdout line is displayed.
+`interval_ms` defaults to 30000 and is validated like other intervals.
+`click_command` is optional and runs on left click.
 
 ### Colors
 
@@ -102,16 +122,19 @@ tooltip_padding_x = 10
 tooltip_padding_y = 8
 tray_menu_padding = 6
 tray_menu_item_padding = 10
+tooltip_max_width = 320
+urgent_foreground = "#E06C75"
 # hover_background = "#5f5f5f"
 # pressed_background = "#6d6d6d"
 # disabled_foreground = "#525252"
 ```
 
 These tokens control bar/module spacing, workspace sizing, tooltip and tray menu
-padding, borders, and rounded corners. If unset, `hover_background` and
-`pressed_background` are derived from `colors.border` using `palette`
-(lightened by 8% and 16%), and `disabled_foreground` defaults to
-`colors.border`. State colors accept the same CSS color syntax.
+padding, tooltip wrapping width, borders, and rounded corners. If unset,
+`hover_background` and `pressed_background` are derived from `colors.border`
+using `palette` (lightened by 8% and 16%), and `disabled_foreground` defaults to
+`colors.border`. State colors accept the same CSS color syntax. Tooltip text
+wraps at `tooltip_max_width` pixels.
 
 ### Fonts
 
@@ -135,6 +158,18 @@ output = "DP-1"        # optional; CLI OUTPUT argument takes precedence
 tooltip_delay_ms = 350
 ```
 
+Validate a config without launching the bar:
+
+```sh
+retushell --validate-config
+retushell --validate-config --config ~/.config/retushell/config.toml
+```
+
+The config file is watched while retushell runs. Valid changes reload
+automatically; invalid edits are logged and ignored while the previous config
+stays active. `general.height`, `general.output`, font, interval, and custom
+worker changes require a restart and are reported in the log.
+
 ### MPRIS popup
 
 ```toml
@@ -146,13 +181,20 @@ show_player = false
 show_album = true
 show_progress = true
 show_controls = true
+show_art = true
+art_size = 64
+show_shuffle_loop = true
+show_player_picker = true
 close_on_unfocused = false
 ```
 
 Controls the popup opened by clicking the MPRIS module. `width`/`height` are
 in pixels and default to a size derived from the font size; `padding` is the
 inner padding. `show_*` toggle the corresponding fields/sections, and
-`close_on_unfocused` closes the popup when it loses keyboard focus.
+`close_on_unfocused` closes the popup when it loses keyboard focus. Album art
+is loaded from local `file://` `mpris:artUrl` values. Click the progress bar to
+seek, use the player picker when multiple players are running, and toggle
+shuffle/loop with the extra controls.
 
 ### Clock
 
@@ -165,7 +207,7 @@ alt_format = " %A | %e %B"
 Both use chrono `strftime` format specifiers. Clicking the clock toggles
 between `format` and `alt_format`.
 
-### Audio and network actions
+### Audio, microphone, and module actions
 
 ```toml
 [audio]
@@ -174,9 +216,78 @@ mixer_command = "foot -e wiremix"  # left click on the volume module
 
 [network]
 click_command = "foot -e iwctl"    # left click on the network module
+
+[battery]
+warning = 20                       # warning threshold percentage
+critical = 10                      # critical threshold percentage
+# click_command = "foot -e btop"
+
+[cpu]
+# click_command = "foot -e btop"  # optional left click
+
+[memory]
+# click_command = "foot -e btop"  # optional left click
 ```
 
 Commands are run through `sh -c`, so arguments and shell syntax are supported.
+Scrolling the microphone module adjusts source volume; clicking toggles mute
+with `wpctl`. Battery reads `/sys/class/power_supply` automatically and hides
+when no battery is present.
+
+### Nix integration
+
+The flake exposes a Home Manager module and a Hjem module:
+
+```nix
+# Home Manager
+inputs.retushell.homeManagerModules.default
+```
+
+```nix
+# Hjem (add to hjem.extraModules)
+inputs.retushell.hjemModules.default
+```
+
+Example Home Manager usage:
+
+```nix
+programs.retushell = {
+  enable = true;
+  settings = {
+    general.height = 28;
+    colors = {
+      background = "#1e1e2e";
+      foreground = "#cdd6f4";
+      light = "#89b4fa";
+      border = "#45475a";
+    };
+    style.corner_radius = 6;
+  };
+  service.enable = true;
+};
+```
+
+Example Hjem usage (inside a user entry):
+
+```nix
+hjem.users.alice.programs.retushell = {
+  enable = true;
+  settings.general.height = 28;
+  service.enable = true;
+};
+```
+
+A standalone unit file is also available at
+[`contrib/retushell.service`](./contrib/retushell.service).
+
+### Themes and screenshots
+
+Ready-to-use theme snippets live in [`themes/`](./themes): Catppuccin Mocha,
+Gruvbox Dark, and Tokyo Night. Copy one to `~/.config/retushell/config.toml` or
+merge its `[colors]`/`[style]` sections into your config.
+
+Screenshots and GIFs can be placed in
+[`docs/screenshots/`](./docs/screenshots/README.md).
 
 ### Tray
 

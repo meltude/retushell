@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -16,6 +17,10 @@ pub struct MprisInfo {
     pub artist: String,
     pub title: String,
     pub album: String,
+    pub art_url: Option<String>,
+    pub track_id: Option<String>,
+    pub shuffle: Option<bool>,
+    pub loop_status: Option<String>,
     pub position_us: i64,
     pub length_us: Option<i64>,
     pub can_control: bool,
@@ -73,11 +78,11 @@ impl MprisAction {
     }
 }
 
-pub fn spawn_worker(tx: UnboundedSender<Message>) {
+pub fn spawn_worker(tx: UnboundedSender<Message>, selected: Arc<Mutex<Option<String>>>) {
     thread::Builder::new()
         .name("mpris".into())
         .spawn(move || {
-            let mut last: Option<Option<MprisInfo>> = None;
+            let mut last: Option<(Option<MprisInfo>, Vec<MprisInfo>)> = None;
             let mut preferred: Option<String> = None;
             let mut identities: HashMap<String, String> = HashMap::new();
             let mut connection: Option<Connection> = None;
@@ -86,25 +91,34 @@ pub fn spawn_worker(tx: UnboundedSender<Message>) {
                 if connection.is_none() {
                     connection = Connection::session().ok();
                 }
-                let info: Option<MprisInfo> = match connection.as_ref() {
-                    Some(conn) => match poll(conn, preferred.as_deref(), &mut identities) {
-                        Ok(info) => info,
+                let selected_name = selected.lock().ok().and_then(|value| value.clone());
+                let preferred_name = selected_name.as_deref().or(preferred.as_deref());
+                let snapshot = match connection.as_ref() {
+                    Some(conn) => match poll(conn, preferred_name, &mut identities) {
+                        Ok(snapshot) => snapshot,
                         Err(_) => {
                             connection = None;
                             identities.clear();
-                            None
+                            (None, Vec::new())
                         }
                     },
-                    None => None,
+                    None => (None, Vec::new()),
                 };
 
-                if let Some(info) = &info {
+                if selected_name.is_none() {
+                    if let Some(info) = &snapshot.0 {
+                        preferred = Some(info.bus_name.clone());
+                    }
+                } else if let Some(info) = &snapshot.0 {
                     preferred = Some(info.bus_name.clone());
                 }
 
-                if last.as_ref() != Some(&info) {
-                    let _ = tx.unbounded_send(Message::Mpris(info.clone()));
-                    last = Some(info);
+                if last.as_ref() != Some(&snapshot) {
+                    let _ = tx.unbounded_send(Message::Mpris {
+                        current: snapshot.0.clone(),
+                        players: snapshot.1.clone(),
+                    });
+                    last = Some(snapshot);
                 }
                 thread::sleep(Duration::from_millis(500));
             }
@@ -132,15 +146,74 @@ pub fn control(bus_name: String, action: MprisAction) {
     });
 }
 
+pub fn seek(bus_name: String, track_id: String, position_us: i64) {
+    thread::spawn(move || {
+        let Ok(connection) = Connection::session() else {
+            return;
+        };
+        let Ok(track) = zbus::zvariant::ObjectPath::try_from(track_id.as_str()) else {
+            eprintln!("retushell: mpris invalid track id {track_id}");
+            return;
+        };
+        if let Err(error) = connection.call_method(
+            Some(bus_name.as_str()),
+            "/org/mpris/MediaPlayer2",
+            Some("org.mpris.MediaPlayer2.Player"),
+            "SetPosition",
+            &(track, position_us),
+        ) {
+            eprintln!("retushell: mpris SetPosition on {bus_name} failed: {error}");
+        }
+    });
+}
+
+pub fn set_shuffle(bus_name: String, shuffle: bool) {
+    thread::spawn(move || {
+        let Ok(connection) = Connection::session() else {
+            return;
+        };
+        let Ok(proxy) = Proxy::new(
+            &connection,
+            bus_name.as_str(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        ) else {
+            return;
+        };
+        if let Err(error) = proxy.set_property("Shuffle", shuffle) {
+            eprintln!("retushell: mpris Shuffle on {bus_name} failed: {error}");
+        }
+    });
+}
+
+pub fn set_loop_status(bus_name: String, loop_status: String) {
+    thread::spawn(move || {
+        let Ok(connection) = Connection::session() else {
+            return;
+        };
+        let Ok(proxy) = Proxy::new(
+            &connection,
+            bus_name.as_str(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        ) else {
+            return;
+        };
+        if let Err(error) = proxy.set_property("LoopStatus", loop_status.as_str()) {
+            eprintln!("retushell: mpris LoopStatus on {bus_name} failed: {error}");
+        }
+    });
+}
+
 fn poll(
     conn: &Connection,
     preferred: Option<&str>,
     identities: &mut HashMap<String, String>,
-) -> zbus::Result<Option<MprisInfo>> {
+) -> zbus::Result<(Option<MprisInfo>, Vec<MprisInfo>)> {
     let dbus = zbus::blocking::fdo::DBusProxy::new(conn)?;
     let names = dbus.list_names()?;
 
-    let mut best: Option<((u8, u8), MprisInfo)> = None;
+    let mut ranked: Vec<((u8, u8), MprisInfo)> = Vec::new();
     for name in names {
         let name = name.as_str();
         if !name.starts_with("org.mpris.MediaPlayer2.")
@@ -190,6 +263,15 @@ fn poll(
             .and_then(owned_to_string)
             .or_else(|| metadata.get("album").and_then(owned_to_string))
             .unwrap_or_default();
+        let art_url = metadata
+            .get("mpris:artUrl")
+            .and_then(owned_to_string)
+            .or_else(|| metadata.get("artUrl").and_then(owned_to_string))
+            .filter(|url| !url.is_empty());
+        let track_id = metadata
+            .get("mpris:trackid")
+            .and_then(owned_to_track_id)
+            .or_else(|| metadata.get("trackid").and_then(owned_to_track_id));
 
         let length_us = metadata
             .get("mpris:length")
@@ -214,6 +296,8 @@ fn poll(
         let can_go_previous = proxy
             .get_property::<bool>("CanGoPrevious")
             .unwrap_or(false);
+        let shuffle = proxy.get_property::<bool>("Shuffle").ok();
+        let loop_status = proxy.get_property::<String>("LoopStatus").ok();
 
         let player = identities
             .entry(name.to_string())
@@ -227,6 +311,10 @@ fn poll(
             artist,
             title,
             album,
+            art_url,
+            track_id,
+            shuffle,
+            loop_status,
             position_us,
             length_us,
             can_control,
@@ -235,16 +323,13 @@ fn poll(
         };
 
         let tie = u8::from(preferred != Some(name));
-        let rank = (priority, tie);
-        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-            best = Some((rank, info));
-        }
-        if rank == (0, 0) {
-            break;
-        }
+        ranked.push(((priority, tie), info));
     }
 
-    Ok(best.map(|(_, info)| info))
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let players: Vec<MprisInfo> = ranked.iter().map(|(_, info)| info.clone()).collect();
+    let current = players.first().cloned();
+    Ok((current, players))
 }
 
 fn player_identity(conn: &Connection, bus_name: &str) -> String {
@@ -291,6 +376,14 @@ fn owned_to_i64(value: &OwnedValue) -> Option<i64> {
         .or_else(|| u64::try_from(value).ok().and_then(|number| i64::try_from(number).ok()))
 }
 
+fn owned_to_track_id(value: &OwnedValue) -> Option<String> {
+    let value = value.try_clone().ok()?;
+    if let Ok(path) = zbus::zvariant::OwnedObjectPath::try_from(value.try_clone().ok()?) {
+        return Some(path.to_string());
+    }
+    String::try_from(value).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +409,10 @@ mod tests {
             artist: "Artist".into(),
             title: "Title".into(),
             album: String::new(),
+            art_url: None,
+            track_id: None,
+            shuffle: None,
+            loop_status: None,
             position_us: 0,
             length_us: None,
             can_control: true,

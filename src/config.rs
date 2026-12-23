@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -36,6 +37,12 @@ pub const DEFAULT_TOOLTIP_PADDING_X: u32 = 10;
 pub const DEFAULT_TOOLTIP_PADDING_Y: u32 = 8;
 pub const DEFAULT_TRAY_MENU_PADDING: u32 = 6;
 pub const DEFAULT_TRAY_MENU_ITEM_PADDING: u32 = 10;
+pub const DEFAULT_TOOLTIP_MAX_WIDTH: u32 = 320;
+pub const DEFAULT_URGENT_FOREGROUND: u32 = 0xE0_6C_75;
+pub const DEFAULT_BATTERY_WARNING: u8 = 20;
+pub const DEFAULT_BATTERY_CRITICAL: u8 = 10;
+pub const DEFAULT_CUSTOM_INTERVAL_MS: u64 = 30_000;
+pub const DEFAULT_MPRIS_ART_SIZE: u32 = 64;
 const MIN_INTERVAL_MS: u64 = 50;
 const MAX_INTERVAL_MS: u64 = 3_600_000;
 
@@ -47,21 +54,26 @@ pub enum ModuleId {
     Mode,
     Clock,
     Pulseaudio,
+    Microphone,
+    Battery,
     Cpu,
     Memory,
     Tray,
     Network,
     Language,
+    Custom(usize),
 }
 
 impl ModuleId {
-    pub const ALL: [ModuleId; 11] = [
+    pub const ALL: [ModuleId; 13] = [
         ModuleId::Workspaces,
         ModuleId::Mpris,
         ModuleId::Window,
         ModuleId::Mode,
         ModuleId::Clock,
         ModuleId::Pulseaudio,
+        ModuleId::Microphone,
+        ModuleId::Battery,
         ModuleId::Cpu,
         ModuleId::Memory,
         ModuleId::Tray,
@@ -77,15 +89,18 @@ impl ModuleId {
             ModuleId::Mode => "mode",
             ModuleId::Clock => "clock",
             ModuleId::Pulseaudio => "pulseaudio",
+            ModuleId::Microphone => "microphone",
+            ModuleId::Battery => "battery",
             ModuleId::Cpu => "cpu",
             ModuleId::Memory => "memory",
             ModuleId::Tray => "tray",
             ModuleId::Network => "network",
             ModuleId::Language => "language",
+            ModuleId::Custom(_) => "custom",
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    fn parse(value: &str, custom: &[CustomModule]) -> Option<Self> {
         match value.trim() {
             "sway/workspaces" | "workspaces" => Some(ModuleId::Workspaces),
             "mpris" => Some(ModuleId::Mpris),
@@ -93,12 +108,22 @@ impl ModuleId {
             "sway/mode" | "mode" => Some(ModuleId::Mode),
             "clock" => Some(ModuleId::Clock),
             "pulseaudio" | "pulse" => Some(ModuleId::Pulseaudio),
+            "microphone" | "mic" => Some(ModuleId::Microphone),
+            "battery" | "bat" => Some(ModuleId::Battery),
             "cpu" => Some(ModuleId::Cpu),
             "memory" => Some(ModuleId::Memory),
             "tray" => Some(ModuleId::Tray),
             "network" => Some(ModuleId::Network),
             "sway/language" | "language" => Some(ModuleId::Language),
-            _ => None,
+            name => {
+                let custom_name = name
+                    .strip_prefix("custom.")
+                    .or_else(|| name.strip_prefix("custom:"))?;
+                custom
+                    .iter()
+                    .position(|module| module.name == custom_name)
+                    .map(ModuleId::Custom)
+            }
         }
     }
 }
@@ -191,6 +216,8 @@ pub struct StyleConfig {
     pub tooltip_padding_y: u32,
     pub tray_menu_padding: u32,
     pub tray_menu_item_padding: u32,
+    pub tooltip_max_width: u32,
+    pub urgent_foreground: Color,
     pub hover_background: Color,
     pub pressed_background: Color,
     pub disabled_foreground: Color,
@@ -210,6 +237,12 @@ impl StyleConfig {
             tooltip_padding_y: DEFAULT_TOOLTIP_PADDING_Y,
             tray_menu_padding: DEFAULT_TRAY_MENU_PADDING,
             tray_menu_item_padding: DEFAULT_TRAY_MENU_ITEM_PADDING,
+            tooltip_max_width: DEFAULT_TOOLTIP_MAX_WIDTH,
+            urgent_foreground: Color::from_rgb8(
+                ((DEFAULT_URGENT_FOREGROUND >> 16) & 0xFF) as u8,
+                ((DEFAULT_URGENT_FOREGROUND >> 8) & 0xFF) as u8,
+                (DEFAULT_URGENT_FOREGROUND & 0xFF) as u8,
+            ),
             hover_background: lighten_color(colors.border, 0.08),
             pressed_background: lighten_color(colors.border, 0.16),
             disabled_foreground: colors.border,
@@ -243,6 +276,10 @@ pub struct MprisConfig {
     pub show_album: bool,
     pub show_progress: bool,
     pub show_controls: bool,
+    pub show_art: bool,
+    pub art_size: u32,
+    pub show_shuffle_loop: bool,
+    pub show_player_picker: bool,
     pub close_on_unfocused: bool,
 }
 
@@ -256,9 +293,48 @@ impl Default for MprisConfig {
             show_album: true,
             show_progress: true,
             show_controls: true,
+            show_art: true,
+            art_size: DEFAULT_MPRIS_ART_SIZE,
+            show_shuffle_loop: true,
+            show_player_picker: true,
             close_on_unfocused: false,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct BatteryConfig {
+    pub warning: u8,
+    pub critical: u8,
+    pub click_command: Option<String>,
+}
+
+impl Default for BatteryConfig {
+    fn default() -> Self {
+        Self {
+            warning: DEFAULT_BATTERY_WARNING,
+            critical: DEFAULT_BATTERY_CRITICAL,
+            click_command: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CpuConfig {
+    pub click_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MemoryConfig {
+    pub click_command: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomModule {
+    pub name: String,
+    pub command: String,
+    pub interval_ms: u64,
+    pub click_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -332,6 +408,10 @@ pub struct Config {
     pub intervals: Intervals,
     pub mpris: MprisConfig,
     pub style: StyleConfig,
+    pub battery: BatteryConfig,
+    pub cpu: CpuConfig,
+    pub memory: MemoryConfig,
+    pub custom: Vec<CustomModule>,
 }
 
 impl Default for Config {
@@ -354,6 +434,14 @@ impl Default for Config {
             intervals: Intervals::default(),
             mpris: MprisConfig::default(),
             style: StyleConfig::default(),
+            battery: BatteryConfig {
+                warning: DEFAULT_BATTERY_WARNING,
+                critical: DEFAULT_BATTERY_CRITICAL,
+                click_command: None,
+            },
+            cpu: CpuConfig::default(),
+            memory: MemoryConfig::default(),
+            custom: Vec::new(),
         }
     }
 }
@@ -372,6 +460,10 @@ struct RawConfig {
     intervals: RawIntervals,
     mpris: RawMpris,
     style: RawStyle,
+    battery: RawBattery,
+    cpu: RawCpu,
+    memory: RawMemory,
+    custom: BTreeMap<String, RawCustomModule>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -437,7 +529,39 @@ struct RawMpris {
     show_album: Option<bool>,
     show_progress: Option<bool>,
     show_controls: Option<bool>,
+    show_art: Option<bool>,
+    art_size: Option<u32>,
+    show_shuffle_loop: Option<bool>,
+    show_player_picker: Option<bool>,
     close_on_unfocused: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawBattery {
+    warning: Option<u8>,
+    critical: Option<u8>,
+    click_command: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawCpu {
+    click_command: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawMemory {
+    click_command: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawCustomModule {
+    command: Option<String>,
+    interval_ms: Option<u64>,
+    click_command: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -454,6 +578,8 @@ struct RawStyle {
     tooltip_padding_y: Option<u32>,
     tray_menu_padding: Option<u32>,
     tray_menu_item_padding: Option<u32>,
+    tooltip_max_width: Option<u32>,
+    urgent_foreground: Option<String>,
     #[serde(alias = "hover", alias = "hover_bg")]
     hover_background: Option<String>,
     #[serde(alias = "pressed", alias = "pressed_bg")]
@@ -484,6 +610,18 @@ struct RawModules {
 }
 
 pub fn load(explicit_path: Option<&Path>) -> Result<Config, String> {
+    let (path, explicit) = resolve_config_path_inner(explicit_path);
+    let Some(path) = path else {
+        return Ok(Config::default());
+    };
+    load_path(&path, explicit)
+}
+
+pub fn resolve_config_path(explicit_path: Option<&Path>) -> Option<PathBuf> {
+    resolve_config_path_inner(explicit_path).0
+}
+
+fn resolve_config_path_inner(explicit_path: Option<&Path>) -> (Option<PathBuf>, bool) {
     let env_path = env::var_os("RETUSHELL_CONFIG")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -492,11 +630,7 @@ pub fn load(explicit_path: Option<&Path>) -> Result<Config, String> {
         Some(path) => Some(path.to_path_buf()),
         None => env_path.or_else(default_config_path),
     };
-
-    let Some(path) = path else {
-        return Ok(Config::default());
-    };
-    load_path(&path, explicit)
+    (path, explicit)
 }
 
 fn load_path(path: &Path, explicit: bool) -> Result<Config, String> {
@@ -586,10 +720,43 @@ pub fn parse(contents: &str) -> Result<Config, String> {
         border: parse_color("colors.border", raw.colors.border, defaults.colors.border)?,
     };
 
+    let mut custom = Vec::with_capacity(raw.custom.len());
+    for (name, raw_custom) in raw.custom {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("custom module name must not be empty".to_string());
+        }
+        let command = parse_command(
+            &format!("custom.{name}.command"),
+            raw_custom.command,
+            "",
+        )?;
+        let interval_ms = parse_interval(
+            &format!("custom.{name}.interval_ms"),
+            raw_custom.interval_ms,
+            DEFAULT_CUSTOM_INTERVAL_MS,
+        )?;
+        let click_command = parse_optional_command(
+            &format!("custom.{name}.click_command"),
+            raw_custom.click_command,
+        )?;
+        custom.push(CustomModule {
+            name,
+            command,
+            interval_ms,
+            click_command,
+        });
+    }
+
     let modules = Modules {
-        left: parse_modules(raw.modules.left, &defaults.modules.left, "left")?,
-        center: parse_modules(raw.modules.center, &defaults.modules.center, "center")?,
-        right: parse_modules(raw.modules.right, &defaults.modules.right, "right")?,
+        left: parse_modules(raw.modules.left, &defaults.modules.left, "left", &custom)?,
+        center: parse_modules(
+            raw.modules.center,
+            &defaults.modules.center,
+            "center",
+            &custom,
+        )?,
+        right: parse_modules(raw.modules.right, &defaults.modules.right, "right", &custom)?,
     };
 
     let clock = ClockConfig {
@@ -688,6 +855,12 @@ pub fn parse(contents: &str) -> Result<Config, String> {
             "mpris.padding must be between 0 and 64 (got {mpris_padding})"
         ));
     }
+    let mpris_art_size = raw.mpris.art_size.unwrap_or(defaults.mpris.art_size);
+    if !(16..=256).contains(&mpris_art_size) {
+        return Err(format!(
+            "mpris.art_size must be between 16 and 256 (got {mpris_art_size})"
+        ));
+    }
     let mpris = MprisConfig {
         width: mpris_width,
         height: mpris_height,
@@ -702,10 +875,58 @@ pub fn parse(contents: &str) -> Result<Config, String> {
             .mpris
             .show_controls
             .unwrap_or(defaults.mpris.show_controls),
+        show_art: raw.mpris.show_art.unwrap_or(defaults.mpris.show_art),
+        art_size: mpris_art_size,
+        show_shuffle_loop: raw
+            .mpris
+            .show_shuffle_loop
+            .unwrap_or(defaults.mpris.show_shuffle_loop),
+        show_player_picker: raw
+            .mpris
+            .show_player_picker
+            .unwrap_or(defaults.mpris.show_player_picker),
         close_on_unfocused: raw
             .mpris
             .close_on_unfocused
             .unwrap_or(defaults.mpris.close_on_unfocused),
+    };
+
+    let battery_warning = raw.battery.warning.unwrap_or(defaults.battery.warning);
+    if battery_warning > 100 {
+        return Err(format!(
+            "battery.warning must be between 0 and 100 (got {battery_warning})"
+        ));
+    }
+    let battery_critical = raw
+        .battery
+        .critical
+        .unwrap_or(defaults.battery.critical);
+    if battery_critical > 100 {
+        return Err(format!(
+            "battery.critical must be between 0 and 100 (got {battery_critical})"
+        ));
+    }
+    if battery_critical > battery_warning {
+        return Err(format!(
+            "battery.critical ({battery_critical}) must not exceed battery.warning ({battery_warning})"
+        ));
+    }
+    let battery = BatteryConfig {
+        warning: battery_warning,
+        critical: battery_critical,
+        click_command: parse_optional_command(
+            "battery.click_command",
+            raw.battery.click_command,
+        )?,
+    };
+    let cpu = CpuConfig {
+        click_command: parse_optional_command("cpu.click_command", raw.cpu.click_command)?,
+    };
+    let memory = MemoryConfig {
+        click_command: parse_optional_command(
+            "memory.click_command",
+            raw.memory.click_command,
+        )?,
     };
 
     let default_style = StyleConfig::from_colors(colors);
@@ -787,6 +1008,18 @@ pub fn parse(contents: &str) -> Result<Config, String> {
             0,
             64,
         )?,
+        tooltip_max_width: parse_bounded_u32(
+            "style.tooltip_max_width",
+            raw.style.tooltip_max_width,
+            default_style.tooltip_max_width,
+            80,
+            2000,
+        )?,
+        urgent_foreground: parse_color(
+            "style.urgent_foreground",
+            raw.style.urgent_foreground,
+            default_style.urgent_foreground,
+        )?,
         hover_background: parse_color(
             "style.hover_background",
             raw.style.hover_background,
@@ -829,6 +1062,10 @@ pub fn parse(contents: &str) -> Result<Config, String> {
         intervals,
         mpris,
         style,
+        battery,
+        cpu,
+        memory,
+        custom,
     })
 }
 
@@ -856,6 +1093,17 @@ fn parse_command(key: &str, value: Option<String>, default: &str) -> Result<Stri
         return Err(format!("{key} must not be empty"));
     }
     Ok(command.to_string())
+}
+
+fn parse_optional_command(_key: &str, value: Option<String>) -> Result<Option<String>, String> {
+    let Some(command) = value else {
+        return Ok(None);
+    };
+    let command = command.trim();
+    if command.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(command.to_string()))
 }
 
 fn parse_interval(key: &str, value: Option<u64>, default: u64) -> Result<u64, String> {
@@ -927,18 +1175,24 @@ fn parse_modules(
     raw: Option<Vec<String>>,
     default: &[ModuleId],
     region: &str,
+    custom: &[CustomModule],
 ) -> Result<Vec<ModuleId>, String> {
     let Some(raw) = raw else {
         return Ok(default.to_vec());
     };
     raw.into_iter()
         .map(|name| {
-            ModuleId::parse(&name).ok_or_else(|| {
-                let valid = ModuleId::ALL
+            ModuleId::parse(&name, custom).ok_or_else(|| {
+                let mut valid = ModuleId::ALL
                     .iter()
-                    .map(|module| module.name())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .map(|module| module.name().to_string())
+                    .collect::<Vec<_>>();
+                valid.extend(
+                    custom
+                        .iter()
+                        .map(|module| format!("custom.{}", module.name)),
+                );
+                let valid = valid.join(", ");
                 format!("unknown module `{name}` in modules.{region} (valid modules: {valid})")
             })
         })
@@ -1179,6 +1433,96 @@ mod tests {
             defaults.mpris.close_on_unfocused
         );
         assert_eq!(example.style, defaults.style);
+        assert_eq!(example.mpris.show_art, defaults.mpris.show_art);
+        assert_eq!(example.mpris.art_size, defaults.mpris.art_size);
+        assert_eq!(
+            example.mpris.show_shuffle_loop,
+            defaults.mpris.show_shuffle_loop
+        );
+        assert_eq!(
+            example.mpris.show_player_picker,
+            defaults.mpris.show_player_picker
+        );
+        assert_eq!(example.battery.warning, defaults.battery.warning);
+        assert_eq!(example.battery.critical, defaults.battery.critical);
+        assert_eq!(example.battery.click_command, defaults.battery.click_command);
+        assert_eq!(example.cpu.click_command, defaults.cpu.click_command);
+        assert_eq!(example.memory.click_command, defaults.memory.click_command);
+        assert!(example.custom.is_empty());
+    }
+
+    #[test]
+    fn parses_custom_modules_and_daily_driver_options() {
+        let config = parse(
+            r#"
+            [modules]
+            left = ["battery", "microphone", "custom.hello", "custom:weather"]
+
+            [battery]
+            warning = 25
+            critical = 15
+            click_command = "upower -d"
+
+            [cpu]
+            click_command = "foot -e btop"
+
+            [memory]
+            click_command = "foot -e htop"
+
+            [style]
+            tooltip_max_width = 400
+            urgent_foreground = "red"
+
+            [mpris]
+            show_art = false
+            art_size = 96
+            show_shuffle_loop = false
+            show_player_picker = false
+
+            [custom.hello]
+            command = "echo hello"
+            interval_ms = 5000
+            click_command = "notify-send hello"
+
+            [custom.weather]
+            command = "echo sunny"
+            "#,
+        )
+        .expect("valid config");
+        assert_eq!(
+            config.modules.left,
+            vec![
+                ModuleId::Battery,
+                ModuleId::Microphone,
+                ModuleId::Custom(0),
+                ModuleId::Custom(1),
+            ]
+        );
+        assert_eq!(config.battery.warning, 25);
+        assert_eq!(config.battery.critical, 15);
+        assert_eq!(
+            config.battery.click_command.as_deref(),
+            Some("upower -d")
+        );
+        assert_eq!(config.cpu.click_command.as_deref(), Some("foot -e btop"));
+        assert_eq!(config.memory.click_command.as_deref(), Some("foot -e htop"));
+        assert_eq!(config.style.tooltip_max_width, 400);
+        assert_eq!(config.style.urgent_foreground, Color::from_rgb8(255, 0, 0));
+        assert!(!config.mpris.show_art);
+        assert_eq!(config.mpris.art_size, 96);
+        assert!(!config.mpris.show_shuffle_loop);
+        assert!(!config.mpris.show_player_picker);
+        assert_eq!(config.custom.len(), 2);
+        assert_eq!(config.custom[0].name, "hello");
+        assert_eq!(config.custom[0].command, "echo hello");
+        assert_eq!(config.custom[0].interval_ms, 5000);
+        assert_eq!(
+            config.custom[0].click_command.as_deref(),
+            Some("notify-send hello")
+        );
+        assert_eq!(config.custom[1].name, "weather");
+        assert_eq!(config.custom[1].interval_ms, DEFAULT_CUSTOM_INTERVAL_MS);
+        assert_eq!(config.custom[1].click_command, None);
     }
 
     #[test]
@@ -1260,6 +1604,30 @@ mod tests {
 
         let error = parse("[style]\nhover = \"not-a-color\"\n").unwrap_err();
         assert!(error.contains("style.hover_background"));
+
+        let error = parse("[style]\ntooltip_max_width = 50\n").unwrap_err();
+        assert!(error.contains("style.tooltip_max_width"));
+
+        let error = parse("[mpris]\nart_size = 8\n").unwrap_err();
+        assert!(error.contains("mpris.art_size"));
+
+        let error = parse("[battery]\nwarning = 10\ncritical = 20\n").unwrap_err();
+        assert!(error.contains("battery.critical"));
+
+        let error = parse("[battery]\nwarning = 101\n").unwrap_err();
+        assert!(error.contains("battery.warning"));
+
+        let config = parse("[cpu]\nclick_command = \"   \"\n").expect("empty activates nothing");
+        assert_eq!(config.cpu.click_command, None);
+
+        let error = parse("[custom.foo]\ncommand = \"   \"\n").unwrap_err();
+        assert!(error.contains("custom.foo.command"));
+
+        let error = parse("[custom.foo]\ncommand = \"true\"\ninterval_ms = 10\n").unwrap_err();
+        assert!(error.contains("custom.foo.interval_ms"));
+
+        let error = parse("[modules]\nleft = [\"custom.missing\"]\n").unwrap_err();
+        assert!(error.contains("unknown module `custom.missing`"));
     }
 
     #[test]

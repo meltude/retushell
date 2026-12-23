@@ -12,6 +12,45 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use crate::config::{ClockConfig, Intervals};
 use crate::Message;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatteryInfo {
+    pub name: String,
+    pub capacity: u8,
+    pub status: String,
+    pub power_w: Option<f32>,
+}
+
+impl BatteryInfo {
+    pub fn icon(&self) -> &'static str {
+        if self.status == "Charging" {
+            return "󰂄";
+        }
+        match self.capacity {
+            90..=100 => "󰁹",
+            70..=89 => "󰂂",
+            50..=69 => "󰂀",
+            30..=49 => "󰁾",
+            15..=29 => "󰁻",
+            _ => "󰁺",
+        }
+    }
+
+    pub fn label(&self) -> String {
+        format!("{} {}%", self.icon(), self.capacity)
+    }
+
+    pub fn tooltip_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("{} {}%", self.name, self.capacity),
+            format!("Status: {}", self.status),
+        ];
+        if let Some(power) = self.power_w {
+            lines.push(format!("Power: {power:.1} W"));
+        }
+        lines
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Network {
     Wifi { signal: u8 },
@@ -146,6 +185,7 @@ fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
     let mut last_cpu: Option<u8> = None;
     let mut last_memory: Option<u8> = None;
     let mut last_network: Option<NetworkInfo> = None;
+    let mut last_battery: Option<Option<BatteryInfo>> = None;
     let mut iwd = IwdClient::new();
     let mut last_net_stats: Option<(String, u64, u64, Instant)> = None;
     let mut next_network = Instant::now();
@@ -184,6 +224,12 @@ fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
         } else if last_memory.is_none() {
             let _ = tx.unbounded_send(Message::Memory(0));
             last_memory = Some(0);
+        }
+
+        let battery = read_battery();
+        if last_battery.as_ref() != Some(&battery) {
+            let _ = tx.unbounded_send(Message::Battery(battery.clone()));
+            last_battery = Some(battery);
         }
 
         if now >= next_network {
@@ -315,6 +361,41 @@ fn read_cpu() -> Option<(u64, u64)> {
     let total: u64 = fields[..count].iter().sum();
     let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
     Some((total, idle))
+}
+
+fn read_battery() -> Option<BatteryInfo> {
+    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if kind.trim() != "Battery" && !name.starts_with("BAT") {
+            continue;
+        }
+        let Some(capacity) = fs::read_to_string(path.join("capacity"))
+            .ok()
+            .and_then(|value| value.trim().parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let status = fs::read_to_string(path.join("status"))
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "Unknown".to_string());
+        let power_w = fs::read_to_string(path.join("power_now"))
+            .ok()
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|value| *value > 0)
+            .map(|microwatts| microwatts as f32 / 1_000_000.0);
+        return Some(BatteryInfo {
+            name,
+            capacity: capacity.min(100),
+            status,
+            power_w,
+        });
+    }
+    None
 }
 
 fn read_memory_percent() -> Option<u8> {
