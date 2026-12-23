@@ -27,7 +27,6 @@
               ./Cargo.lock
               ./src
               ./tests
-              ./config.example.toml
             ];
           };
 

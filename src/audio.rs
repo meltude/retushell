@@ -3,43 +3,12 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 
-use crate::config::Intervals;
+use crate::defaults;
 use crate::worker::Cancel;
 use crate::{Message, util};
 
 const WPCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const WPCTL_OUTPUT_LIMIT: usize = 64 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MicrophoneState {
-    pub volume: u8,
-    pub muted: bool,
-    pub description: String,
-}
-
-impl MicrophoneState {
-    pub fn label(&self) -> String {
-        if self.muted {
-            "󰍭".to_string()
-        } else {
-            let icon = if self.volume < 50 { "󰍮" } else { "󰍬" };
-            format!("{icon} {}%", self.volume)
-        }
-    }
-
-    pub fn tooltip(&self) -> String {
-        let state = if self.muted {
-            "Muted".to_string()
-        } else {
-            format!("{}%", self.volume)
-        };
-        if self.description.is_empty() {
-            state
-        } else {
-            format!("{state} - {}", self.description)
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioState {
@@ -71,22 +40,16 @@ impl AudioState {
     }
 }
 
-pub fn spawn_worker(
-    tx: UnboundedSender<Message>,
-    intervals: Intervals,
-    cancel: Cancel,
-) -> Option<JoinHandle<()>> {
+pub fn spawn_worker(tx: UnboundedSender<Message>, cancel: Cancel) -> Option<JoinHandle<()>> {
     thread::Builder::new()
         .name("pulseaudio".into())
-        .spawn(move || run_worker(tx, intervals, cancel))
+        .spawn(move || run_worker(tx, cancel))
         .ok()
 }
 
-fn run_worker(tx: UnboundedSender<Message>, intervals: Intervals, cancel: Cancel) {
+fn run_worker(tx: UnboundedSender<Message>, cancel: Cancel) {
     let mut last: Option<AudioState> = None;
-    let mut last_microphone: Option<Option<MicrophoneState>> = None;
     let mut description = String::new();
-    let mut source_description = String::new();
     let mut next_description = Instant::now();
     loop {
         if cancel.is_cancelled() || tx.is_closed() {
@@ -97,10 +60,7 @@ fn run_worker(tx: UnboundedSender<Message>, intervals: Intervals, cancel: Cancel
             if let Some(new_description) = read_sink_description() {
                 description = new_description;
             }
-            if let Some(new_description) = read_source_description() {
-                source_description = new_description;
-            }
-            next_description = now + Duration::from_millis(intervals.audio_description_ms);
+            next_description = now + Duration::from_millis(defaults::AUDIO_DESCRIPTION_INTERVAL_MS);
         }
         if let Some(state) = read_state(description.clone())
             && last.as_ref() != Some(&state)
@@ -108,12 +68,7 @@ fn run_worker(tx: UnboundedSender<Message>, intervals: Intervals, cancel: Cancel
             let _ = tx.unbounded_send(Message::Audio(state.clone()));
             last = Some(state);
         }
-        let microphone = read_microphone_state(source_description.clone());
-        if last_microphone.as_ref() != Some(&microphone) {
-            let _ = tx.unbounded_send(Message::Microphone(microphone.clone()));
-            last_microphone = Some(microphone);
-        }
-        if cancel.wait(Duration::from_millis(intervals.audio_ms)) {
+        if cancel.wait(Duration::from_millis(defaults::AUDIO_INTERVAL_MS)) {
             break;
         }
     }
@@ -122,15 +77,6 @@ fn run_worker(tx: UnboundedSender<Message>, intervals: Intervals, cancel: Cancel
 fn read_state(description: String) -> Option<AudioState> {
     let (volume, muted) = read_volume("@DEFAULT_AUDIO_SINK@")?;
     Some(AudioState {
-        volume,
-        muted,
-        description,
-    })
-}
-
-fn read_microphone_state(description: String) -> Option<MicrophoneState> {
-    let (volume, muted) = read_volume("@DEFAULT_AUDIO_SOURCE@")?;
-    Some(MicrophoneState {
         volume,
         muted,
         description,
@@ -163,10 +109,6 @@ fn read_sink_description() -> Option<String> {
     read_description("@DEFAULT_AUDIO_SINK@")
 }
 
-fn read_source_description() -> Option<String> {
-    read_description("@DEFAULT_AUDIO_SOURCE@")
-}
-
 pub fn parse_description_output(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let mut node_description = None;
@@ -194,34 +136,23 @@ fn read_description(target: &str) -> Option<String> {
     parse_description_output(&output)
 }
 
-pub fn step_volume(up: bool, step: u8) {
-    step_target_volume("@DEFAULT_AUDIO_SINK@", up, step);
-}
-
-pub fn step_microphone_volume(up: bool, step: u8) {
-    step_target_volume("@DEFAULT_AUDIO_SOURCE@", up, step);
-}
-
-fn step_target_volume(target: &str, up: bool, step: u8) {
+pub fn step_volume(up: bool) {
     let step = if up {
-        format!("{step}%+")
+        format!("{}%+", defaults::VOLUME_STEP)
     } else {
-        format!("{step}%-")
+        format!("{}%-", defaults::VOLUME_STEP)
     };
     let mut command = util::command("wpctl");
-    command.args(["set-volume", target, &step, "-l", "1.0"]);
+    command.args(["set-volume", "@DEFAULT_AUDIO_SINK@", &step, "-l", "1.0"]);
     let _ = util::output_with_timeout(&mut command, WPCTL_TIMEOUT, 1024);
 }
 
-pub fn toggle_microphone_mute() {
-    let mut command = util::command("wpctl");
-    command.args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]);
-    let _ = util::output_with_timeout(&mut command, WPCTL_TIMEOUT, 1024);
-}
-
-pub fn open_mixer(command: &str) {
-    if let Err(error) = util::spawn_detached_sh(command) {
-        eprintln!("retushell: failed to launch `{command}`: {error}");
+pub fn open_mixer() {
+    if let Err(error) = util::spawn_detached_sh(defaults::MIXER_COMMAND) {
+        eprintln!(
+            "retushell: failed to launch `{}`: {error}",
+            defaults::MIXER_COMMAND
+        );
     }
 }
 
@@ -265,12 +196,5 @@ mod tests {
         };
         assert_eq!(state.label(), " 42%");
         assert_eq!(state.tooltip(), "Speakers");
-        let mic = MicrophoneState {
-            volume: 80,
-            muted: true,
-            description: String::new(),
-        };
-        assert_eq!(mic.label(), "󰍭");
-        assert_eq!(mic.tooltip(), "Muted");
     }
 }

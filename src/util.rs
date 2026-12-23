@@ -183,6 +183,7 @@ pub fn output_with_timeout(
     })
 }
 
+#[cfg(test)]
 pub fn run_sh_capture(
     script: &str,
     timeout: Duration,

@@ -16,16 +16,6 @@ in {
       description = "The retushell package to use.";
     };
 
-    settings = lib.mkOption {
-      type = lib.types.attrs;
-      default = {};
-      example = {
-        general.height = 28;
-        colors.background = "#101010";
-      };
-      description = "TOML settings written to ~/.config/retushell/config.toml.";
-    };
-
     service.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -35,10 +25,6 @@ in {
 
   config = lib.mkIf cfg.enable {
     home.packages = [cfg.package];
-
-    xdg.configFile."retushell/config.toml" = lib.mkIf (cfg.settings != {}) {
-      source = (pkgs.formats.toml {}).generate "retushell-config.toml" cfg.settings;
-    };
 
     systemd.user.services = lib.mkIf cfg.service.enable {
       retushell = {

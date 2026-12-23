@@ -26,8 +26,8 @@ ci: fmt-check clippy test
 run *args: build
     ./target/release/retushell {{args}}
 
-diagnose *args: build
-    ./target/release/retushell --diagnose {{args}}
+diagnose: build
+    ./target/release/retushell --diagnose
 
 clean:
     cargo clean

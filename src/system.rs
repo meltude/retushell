@@ -10,47 +10,8 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::Message;
-use crate::config::{ClockConfig, Intervals};
+use crate::defaults;
 use crate::worker::Cancel;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BatteryInfo {
-    pub name: String,
-    pub capacity: u8,
-    pub status: String,
-    pub power_w: Option<f32>,
-}
-
-impl BatteryInfo {
-    pub fn icon(&self) -> &'static str {
-        if self.status == "Charging" {
-            return "󰂄";
-        }
-        match self.capacity {
-            90..=100 => "󰁹",
-            70..=89 => "󰂂",
-            50..=69 => "󰂀",
-            30..=49 => "󰁾",
-            15..=29 => "󰁻",
-            _ => "󰁺",
-        }
-    }
-
-    pub fn label(&self) -> String {
-        format!("{} {}%", self.icon(), self.capacity)
-    }
-
-    pub fn tooltip_lines(&self) -> Vec<String> {
-        let mut lines = vec![
-            format!("{} {}%", self.name, self.capacity),
-            format!("Status: {}", self.status),
-        ];
-        if let Some(power) = self.power_w {
-            lines.push(format!("Power: {power:.1} W"));
-        }
-        lines
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Network {
@@ -144,43 +105,29 @@ fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
-pub fn spawn_clock_worker(
-    tx: UnboundedSender<Message>,
-    clock: ClockConfig,
-    interval_ms: u64,
-    cancel: Cancel,
-) -> Option<JoinHandle<()>> {
+pub fn spawn_clock_worker(tx: UnboundedSender<Message>, cancel: Cancel) -> Option<JoinHandle<()>> {
     thread::Builder::new()
         .name("clock".into())
-        .spawn(move || clock_worker(tx, clock, interval_ms, cancel))
+        .spawn(move || clock_worker(tx, cancel))
         .ok()
 }
 
-pub fn spawn_system_worker(
-    tx: UnboundedSender<Message>,
-    intervals: Intervals,
-    cancel: Cancel,
-) -> Option<JoinHandle<()>> {
+pub fn spawn_system_worker(tx: UnboundedSender<Message>, cancel: Cancel) -> Option<JoinHandle<()>> {
     thread::Builder::new()
         .name("system-stats".into())
-        .spawn(move || system_worker(tx, intervals, cancel))
+        .spawn(move || system_worker(tx, cancel))
         .ok()
 }
 
-fn clock_worker(
-    tx: UnboundedSender<Message>,
-    clock: ClockConfig,
-    interval_ms: u64,
-    cancel: Cancel,
-) {
+fn clock_worker(tx: UnboundedSender<Message>, cancel: Cancel) {
     let mut last: Option<(String, String)> = None;
     loop {
         if cancel.is_cancelled() || tx.is_closed() {
             break;
         }
         let now = Local::now();
-        let main = now.format(&clock.format).to_string();
-        let alt = now.format(&clock.alt_format).to_string();
+        let main = now.format(defaults::CLOCK_FORMAT).to_string();
+        let alt = now.format(defaults::CLOCK_ALT_FORMAT).to_string();
         let current = (main, alt);
         if last.as_ref() != Some(&current) {
             let _ = tx.unbounded_send(Message::Clock {
@@ -190,18 +137,17 @@ fn clock_worker(
             last = Some(current);
         }
         // Wake often enough to hit the next minute without visible lag.
-        if cancel.wait(Duration::from_millis(interval_ms)) {
+        if cancel.wait(Duration::from_millis(defaults::CLOCK_INTERVAL_MS)) {
             break;
         }
     }
 }
 
-fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals, cancel: Cancel) {
+fn system_worker(tx: UnboundedSender<Message>, cancel: Cancel) {
     let mut prev_cpu = read_cpu();
     let mut last_cpu: Option<u8> = None;
     let mut last_memory: Option<u8> = None;
     let mut last_network: Option<NetworkInfo> = None;
-    let mut last_battery: Option<Option<BatteryInfo>> = None;
     let mut iwd = IwdClient::new();
     let mut last_net_stats: Option<(String, u64, u64, Instant)> = None;
     let mut next_network = Instant::now();
@@ -245,22 +191,16 @@ fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals, cancel: Can
             last_memory = Some(0);
         }
 
-        let battery = read_battery();
-        if last_battery.as_ref() != Some(&battery) {
-            let _ = tx.unbounded_send(Message::Battery(battery.clone()));
-            last_battery = Some(battery);
-        }
-
         if now >= next_network {
             let network = read_network(&mut iwd, &mut last_net_stats, now);
             if last_network.as_ref() != Some(&network) {
                 let _ = tx.unbounded_send(Message::Network(network.clone()));
                 last_network = Some(network);
             }
-            next_network = now + Duration::from_millis(intervals.network_ms);
+            next_network = now + Duration::from_millis(defaults::NETWORK_INTERVAL_MS);
         }
 
-        if cancel.wait(Duration::from_millis(intervals.system_ms)) {
+        if cancel.wait(Duration::from_millis(defaults::SYSTEM_INTERVAL_MS)) {
             break;
         }
     }
@@ -385,45 +325,6 @@ pub fn parse_cpu_stat(stat: &str) -> Option<(u64, u64)> {
 fn read_cpu() -> Option<(u64, u64)> {
     let stat = fs::read_to_string("/proc/stat").ok()?;
     parse_cpu_stat(&stat)
-}
-
-fn read_battery() -> Option<BatteryInfo> {
-    read_battery_from(Path::new("/sys/class/power_supply"))
-}
-
-pub fn read_battery_from(root: &Path) -> Option<BatteryInfo> {
-    let entries = fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if kind.trim() != "Battery" && !name.starts_with("BAT") {
-            continue;
-        }
-        let Some(capacity) = fs::read_to_string(path.join("capacity"))
-            .ok()
-            .and_then(|value| value.trim().parse::<u8>().ok())
-        else {
-            continue;
-        };
-        let status = fs::read_to_string(path.join("status"))
-            .map(|value| value.trim().to_string())
-            .ok()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "Unknown".to_string());
-        let power_w = fs::read_to_string(path.join("power_now"))
-            .ok()
-            .and_then(|value| value.trim().parse::<i64>().ok())
-            .filter(|value| *value > 0)
-            .map(|microwatts| microwatts as f32 / 1_000_000.0);
-        return Some(BatteryInfo {
-            name,
-            capacity: capacity.min(100),
-            status,
-            power_w,
-        });
-    }
-    None
 }
 
 pub fn parse_memory_percent(content: &str) -> Option<u8> {
@@ -603,13 +504,6 @@ fn read_wifi_signal(interface: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn fixture(path: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(path)
-    }
 
     #[test]
     fn parses_proc_stat_fixture() {
@@ -627,21 +521,6 @@ mod tests {
             Some(30)
         );
         assert_eq!(parse_memory_percent("MemTotal: 0 kB"), Some(0));
-    }
-
-    #[test]
-    fn parses_battery_sysfs_fixture() {
-        let battery = read_battery_from(&fixture("")).expect("fixture battery");
-        assert_eq!(battery.capacity, 73);
-        assert_eq!(battery.status, "Discharging");
-        assert_eq!(battery.power_w, Some(8.5));
-        assert_eq!(battery.label(), "󰂂 73%");
-        assert!(
-            battery
-                .tooltip_lines()
-                .iter()
-                .any(|line| line.contains("8.5 W"))
-        );
     }
 
     #[test]

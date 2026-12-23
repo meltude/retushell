@@ -1,7 +1,6 @@
 mod audio;
 mod compositor_integration;
-mod config;
-mod custom;
+mod defaults;
 mod mpris;
 mod system;
 mod tray;
@@ -36,7 +35,7 @@ use iced_layershell::reexport::{
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
 
-use config::{Config, ModuleId};
+use defaults::ModuleId;
 use worker::Cancel;
 
 fn main() -> iced_layershell::Result {
@@ -52,44 +51,27 @@ fn main() -> iced_layershell::Result {
         println!("retushell {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
-
-    let config = match config::load(cli.config.as_deref()) {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!("retushell: config error: {error}");
-            std::process::exit(1);
-        }
-    };
-    if cli.validate_config {
-        println!("retushell: config is valid");
-        std::process::exit(0);
-    }
     if cli.diagnose {
-        print_diagnostics(&config, cli.config.as_deref());
+        print_diagnostics();
         std::process::exit(0);
     }
 
-    let output = cli.output.or_else(|| config.output.clone());
+    let output = cli.output;
     let start_mode = match &output {
         Some(output) => StartMode::TargetScreen(output.clone()),
         None => StartMode::Active,
     };
     let app_output = output.clone();
-    let app_config = config.clone();
-    let app_config_path = cli.config.clone();
 
-    // iced's font API requires &'static str. Leak once at startup; live config
-    // reloads preserve the running font instead of reparsing/leaking again.
-    let font_family: &'static str = Box::leak(config.font.family.clone().into_boxed_str());
-    let font_size = config.font.size;
-    let bar_height = config.height;
+    let font_size = defaults::FONT_SIZE;
+    let bar_height = defaults::BAR_HEIGHT;
 
     iced_layershell::disable_clipboard();
 
     let settings = Settings {
-        fonts: load_fonts(&config),
+        fonts: load_fonts(),
         default_font: Font {
-            family: iced::font::Family::Name(font_family),
+            family: iced::font::Family::Name(defaults::FONT_FAMILY),
             ..Font::default()
         },
         default_text_size: Pixels(font_size),
@@ -108,13 +90,7 @@ fn main() -> iced_layershell::Result {
     };
 
     daemon(
-        move || {
-            App::new(
-                app_output.clone(),
-                app_config.clone(),
-                app_config_path.clone(),
-            )
-        },
+        move || App::new(app_output.clone()),
         "retushell",
         App::update,
         App::view,
@@ -124,18 +100,17 @@ fn main() -> iced_layershell::Result {
         // changes or shifts, leaving stray glyph columns behind. Alternating
         // between two visually identical background colors forces a full
         // surface redraw on content updates.
-        let colors = state.config.colors;
         let background_color = if state.render_toggle {
             Color {
                 a: 0.999_999_94,
-                ..colors.background
+                ..defaults::BACKGROUND
             }
         } else {
-            colors.background
+            defaults::BACKGROUND
         };
         iced::theme::Style {
             background_color,
-            text_color: colors.foreground,
+            text_color: defaults::FOREGROUND,
         }
     })
     .subscription(App::subscription)
@@ -144,22 +119,18 @@ fn main() -> iced_layershell::Result {
 }
 
 struct Cli {
-    config: Option<PathBuf>,
     output: Option<String>,
-    validate_config: bool,
     version: bool,
     diagnose: bool,
 }
 
 fn parse_args() -> Result<Option<Cli>, String> {
-    let mut config = None;
     let mut output = None;
-    let mut validate_config = false;
     let mut version = false;
     let mut diagnose = false;
-    let mut args = std::env::args().skip(1);
+    let args = std::env::args().skip(1);
 
-    while let Some(arg) = args.next() {
+    for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -170,18 +141,6 @@ fn parse_args() -> Result<Option<Cli>, String> {
             }
             "--diagnose" => {
                 diagnose = true;
-            }
-            "--validate-config" => {
-                validate_config = true;
-            }
-            "-c" | "--config" => {
-                let path = args
-                    .next()
-                    .ok_or_else(|| format!("{arg} requires a path"))?;
-                config = Some(PathBuf::from(path));
-            }
-            value if value.starts_with("--config=") => {
-                config = Some(PathBuf::from(&value["--config=".len()..]));
             }
             value if value.starts_with('-') => {
                 return Err(format!("unknown option `{value}`"));
@@ -196,9 +155,7 @@ fn parse_args() -> Result<Option<Cli>, String> {
     }
 
     Ok(Some(Cli {
-        config,
         output,
-        validate_config,
         version,
         diagnose,
     }))
@@ -208,28 +165,18 @@ fn usage() -> &'static str {
     "Usage: retushell [OPTIONS] [OUTPUT]
 
 Options:
-  -c, --config <PATH>   Path to config.toml
-      --validate-config  Validate config and exit
-      --diagnose         Print resolved config, environment, and tools, then exit
-  -V, --version         Print version and exit
-  -h, --help            Show this help
-
-Without --config, retushell reads $RETUSHELL_CONFIG, then
-$XDG_CONFIG_HOME/retushell/config.toml (~/.config/retushell/config.toml)."
+      --diagnose   Print environment and tool paths, then exit
+  -V, --version    Print version and exit
+  -h, --help       Show this help"
 }
 
-fn print_diagnostics(config: &Config, explicit_config: Option<&std::path::Path>) {
+fn print_diagnostics() {
     println!("retushell {}", env!("CARGO_PKG_VERSION"));
-    if let Some(path) = config::resolve_config_path(explicit_config) {
-        println!("config.path = {}", path.display());
-    } else {
-        println!("config.path = <defaults>");
-    }
-    println!("config.height = {}", config.height);
-    println!("config.output = {:?}", config.output);
+    println!("layout.height = {}", defaults::BAR_HEIGHT);
     println!(
-        "config.font = {} @ {}px",
-        config.font.family, config.font.size
+        "layout.font = {} @ {}px",
+        defaults::FONT_FAMILY,
+        defaults::FONT_SIZE
     );
     println!(
         "env.WAYLAND_DISPLAY = {:?}",
@@ -247,26 +194,14 @@ fn print_diagnostics(config: &Config, explicit_config: Option<&std::path::Path>)
     for tool in ["sh", "wpctl", "fc-match", "foot"] {
         println!("tool.{tool} = {}", util::find_program(tool).display());
     }
-    println!("modules.left = {:?}", config.modules.left);
-    println!("modules.center = {:?}", config.modules.center);
-    println!("modules.right = {:?}", config.modules.right);
+    println!("modules.left = {:?}", defaults::LEFT_MODULES);
+    println!("modules.center = {:?}", defaults::CENTER_MODULES);
+    println!("modules.right = {:?}", defaults::RIGHT_MODULES);
 }
 
-fn load_fonts(config: &Config) -> Vec<Cow<'static, [u8]>> {
-    if let Some(path) = &config.font.path {
-        match std::fs::read(path) {
-            Ok(bytes) => return vec![Cow::Owned(bytes)],
-            Err(error) => {
-                eprintln!(
-                    "retushell: failed to load font {}: {error}; falling back to fontconfig",
-                    path.display()
-                );
-            }
-        }
-    }
-
+fn load_fonts() -> Vec<Cow<'static, [u8]>> {
     let mut command = util::command("fc-match");
-    command.args(["--format=%{file}", config.font.family.as_str()]);
+    command.args(["--format=%{file}", defaults::FONT_FAMILY]);
     if let Ok(output) = util::output_with_timeout(&mut command, Duration::from_secs(2), 8192)
         && output.success
     {
@@ -286,8 +221,6 @@ enum TooltipKind {
     Network,
     Language,
     Pulse,
-    Microphone,
-    Battery,
     Cpu,
     Memory,
 }
@@ -312,7 +245,6 @@ struct TrayMenuPopup {
 }
 
 struct App {
-    config: Config,
     render_toggle: bool,
     bar_output: Option<String>,
     workspaces: Vec<compositor_integration::Workspace>,
@@ -323,8 +255,6 @@ struct App {
     clock_alt: String,
     clock_alt_mode: bool,
     audio: audio::AudioState,
-    microphone: Option<audio::MicrophoneState>,
-    battery: Option<system::BatteryInfo>,
     cpu: u8,
     memory: u8,
     network: system::NetworkInfo,
@@ -333,9 +263,6 @@ struct App {
     mpris_art: Option<(String, image::Handle)>,
     mpris_art_url: Option<String>,
     mpris_selected: Arc<Mutex<Option<String>>>,
-    custom_outputs: Vec<String>,
-    custom_generation: usize,
-    custom_cancel: Cancel,
     clock_cancel: Cancel,
     system_cancel: Cancel,
     audio_cancel: Cancel,
@@ -367,25 +294,16 @@ enum Message {
     Cpu(u8),
     Memory(u8),
     Network(system::NetworkInfo),
-    Battery(Option<system::BatteryInfo>),
     Audio(audio::AudioState),
-    Microphone(Option<audio::MicrophoneState>),
     Mpris {
         current: Option<mpris::MprisInfo>,
         players: Vec<mpris::MprisInfo>,
     },
-    Custom(usize, usize, String),
     Tray(Vec<tray::TrayItem>),
     WorkspaceClicked(String),
     ClockToggle,
     PulseClick,
     PulseScroll(bool),
-    MicrophoneClick,
-    MicrophoneScroll(bool),
-    BatteryClick,
-    CpuClick,
-    MemoryClick,
-    CustomClick(usize),
     NetworkClick,
     TrayPrimary(String, String),
     TraySecondary(String, String),
@@ -404,7 +322,6 @@ enum Message {
     MprisSeek(f32),
     MprisShuffle,
     MprisLoop,
-    ConfigReloaded(Result<Config, String>),
     EscapePressed(iced::window::Id),
     WindowUnfocused(iced::window::Id),
     TrayMenuLoaded(String, String, f32, Result<Vec<tray::MenuItem>, String>),
@@ -414,40 +331,22 @@ enum Message {
 }
 
 impl App {
-    fn new(bar_output: Option<String>, config: Config, explicit_config: Option<PathBuf>) -> Self {
+    fn new(bar_output: Option<String>) -> Self {
         let (tx, rx) = unbounded();
         let mpris_selected = Arc::new(Mutex::new(None));
         compositor_integration::spawn_worker(tx.clone());
         let clock_cancel = Cancel::new();
-        let _ = system::spawn_clock_worker(
-            tx.clone(),
-            config.clock.clone(),
-            config.intervals.clock_ms,
-            clock_cancel.clone(),
-        );
+        let _ = system::spawn_clock_worker(tx.clone(), clock_cancel.clone());
         let system_cancel = Cancel::new();
-        let _ = system::spawn_system_worker(tx.clone(), config.intervals, system_cancel.clone());
+        let _ = system::spawn_system_worker(tx.clone(), system_cancel.clone());
         let audio_cancel = Cancel::new();
-        let _ = audio::spawn_worker(tx.clone(), config.intervals, audio_cancel.clone());
+        let _ = audio::spawn_worker(tx.clone(), audio_cancel.clone());
         mpris::spawn_worker(tx.clone(), mpris_selected.clone());
         tray::spawn_worker(tx.clone());
-        let custom_cancel = Cancel::new();
-        let custom_generation = 0usize;
-        let _ = custom::spawn_workers(
-            tx.clone(),
-            &config.custom,
-            custom_generation,
-            custom_cancel.clone(),
-        );
-        if let Some(path) = config::resolve_config_path(explicit_config.as_deref()) {
-            spawn_config_watcher(tx.clone(), explicit_config.clone(), path);
-        }
-        let custom_count = config.custom.len();
         let sender = tx.clone();
         drop(tx);
 
         Self {
-            config,
             render_toggle: false,
             bar_output,
             workspaces: Vec::new(),
@@ -462,8 +361,6 @@ impl App {
                 muted: false,
                 description: String::new(),
             },
-            microphone: None,
-            battery: None,
             cpu: 0,
             memory: 0,
             network: system::NetworkInfo::default(),
@@ -472,9 +369,6 @@ impl App {
             mpris_art: None,
             mpris_art_url: None,
             mpris_selected,
-            custom_outputs: vec![String::new(); custom_count],
-            custom_generation,
-            custom_cancel,
             clock_cancel,
             system_cancel,
             audio_cancel,
@@ -532,27 +426,10 @@ impl App {
                 self.audio = audio;
                 self.render_toggle = !self.render_toggle;
             }
-            Message::Microphone(microphone) => {
-                self.microphone = microphone;
-                self.render_toggle = !self.render_toggle;
-            }
-            Message::Battery(battery) => {
-                self.battery = battery;
-                self.render_toggle = !self.render_toggle;
-            }
             Message::Mpris { current, players } => {
                 self.mpris = current;
                 self.mpris_players = players;
                 self.update_mpris_art();
-                self.render_toggle = !self.render_toggle;
-            }
-            Message::Custom(generation, index, text) => {
-                if generation != self.custom_generation {
-                    return Task::none();
-                }
-                if let Some(slot) = self.custom_outputs.get_mut(index) {
-                    *slot = text;
-                }
                 self.render_toggle = !self.render_toggle;
             }
             Message::Tray(tray) => {
@@ -569,48 +446,13 @@ impl App {
                 self.render_toggle = !self.render_toggle;
             }
             Message::PulseClick => {
-                let command = self.config.audio.mixer_command.clone();
-                std::thread::spawn(move || audio::open_mixer(&command));
+                std::thread::spawn(audio::open_mixer);
             }
             Message::PulseScroll(up) => {
-                let step = self.config.audio.volume_step;
-                std::thread::spawn(move || audio::step_volume(up, step));
-            }
-            Message::MicrophoneClick => {
-                std::thread::spawn(audio::toggle_microphone_mute);
-            }
-            Message::MicrophoneScroll(up) => {
-                let step = self.config.audio.volume_step;
-                std::thread::spawn(move || audio::step_microphone_volume(up, step));
-            }
-            Message::BatteryClick => {
-                if let Some(command) = self.config.battery.click_command.clone() {
-                    spawn_shell(command);
-                }
-            }
-            Message::CpuClick => {
-                if let Some(command) = self.config.cpu.click_command.clone() {
-                    spawn_shell(command);
-                }
-            }
-            Message::MemoryClick => {
-                if let Some(command) = self.config.memory.click_command.clone() {
-                    spawn_shell(command);
-                }
-            }
-            Message::CustomClick(index) => {
-                if let Some(command) = self
-                    .config
-                    .custom
-                    .get(index)
-                    .and_then(|module| module.click_command.clone())
-                {
-                    spawn_shell(command);
-                }
+                std::thread::spawn(move || audio::step_volume(up));
             }
             Message::NetworkClick => {
-                let command = self.config.network.click_command.clone();
-                spawn_shell(command);
+                spawn_shell(defaults::NETWORK_CLICK_COMMAND.to_string());
             }
             Message::TrayPrimary(service, path) => {
                 tray::activate(service, path, tray::TrayClick::Primary);
@@ -705,12 +547,6 @@ impl App {
             Message::WindowUnfocused(id) => {
                 if self.tray_menu.as_ref().map(|menu| menu.id) == Some(id)
                     && let Some(task) = self.close_tray_menu()
-                {
-                    return task;
-                }
-                if self.config.mpris.close_on_unfocused
-                    && self.mpris_popup == Some(id)
-                    && let Some(task) = self.close_mpris_popup()
                 {
                     return task;
                 }
@@ -847,68 +683,6 @@ impl App {
                 self.render_toggle = !self.render_toggle;
                 std::thread::spawn(move || mpris::set_loop_status(bus_name, next));
             }
-            Message::ConfigReloaded(result) => match result {
-                Ok(mut config) => {
-                    let changes = self.config.reload_changes(&config);
-                    if changes.startup_only {
-                        config.preserve_startup_fields(&self.config);
-                        eprintln!(
-                            "retushell: output, height, and font changes require restarting retushell; keeping the running values"
-                        );
-                    }
-                    if changes.clock_worker {
-                        self.clock_cancel.cancel();
-                        self.clock_cancel = Cancel::new();
-                        let _ = system::spawn_clock_worker(
-                            self.sender.clone(),
-                            config.clock.clone(),
-                            config.intervals.clock_ms,
-                            self.clock_cancel.clone(),
-                        );
-                    }
-                    if changes.system_worker {
-                        self.system_cancel.cancel();
-                        self.system_cancel = Cancel::new();
-                        let _ = system::spawn_system_worker(
-                            self.sender.clone(),
-                            config.intervals,
-                            self.system_cancel.clone(),
-                        );
-                    }
-                    if changes.audio_worker {
-                        self.audio_cancel.cancel();
-                        self.audio_cancel = Cancel::new();
-                        let _ = audio::spawn_worker(
-                            self.sender.clone(),
-                            config.intervals,
-                            self.audio_cancel.clone(),
-                        );
-                    }
-                    if changes.custom_workers {
-                        self.custom_cancel.cancel();
-                        self.custom_cancel = Cancel::new();
-                        self.custom_generation = self.custom_generation.wrapping_add(1);
-                        let _ = custom::spawn_workers(
-                            self.sender.clone(),
-                            &config.custom,
-                            self.custom_generation,
-                            self.custom_cancel.clone(),
-                        );
-                        self.custom_outputs = vec![String::new(); config.custom.len()];
-                    }
-                    let restart_hint = changes.worker_restart_required();
-                    self.config = config;
-                    self.render_toggle = !self.render_toggle;
-                    if restart_hint {
-                        eprintln!("retushell: config reloaded (restarted changed workers)");
-                    } else {
-                        eprintln!("retushell: config reloaded");
-                    }
-                }
-                Err(error) => {
-                    eprintln!("retushell: config reload failed: {error}");
-                }
-            },
             Message::EscapePressed(window) => {
                 if self.mpris_popup == Some(window)
                     && let Some(task) = self.close_mpris_popup()
@@ -989,7 +763,7 @@ impl App {
 
     fn schedule_tooltip(&self, kind: TooltipKind, generation: u64) -> Task<Message> {
         let sender = self.sender.clone();
-        let delay = Duration::from_millis(self.config.tooltip_delay_ms);
+        let delay = Duration::from_millis(defaults::TOOLTIP_DELAY_MS);
         std::thread::spawn(move || {
             std::thread::sleep(delay);
             let _ = sender.unbounded_send(Message::TooltipReady(kind, generation));
@@ -998,7 +772,7 @@ impl App {
     }
 
     fn module<'a>(&self, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-        let style = self.config.style;
+        let style = defaults::STYLE;
         container_widget(content)
             .height(Length::Fill)
             .align_y(Alignment::Center)
@@ -1013,13 +787,13 @@ impl App {
 
     fn label(&self, value: impl Into<String>) -> Text<'static> {
         text_widget(value.into())
-            .size(self.config.font.size)
-            .color(self.config.colors.foreground)
+            .size(defaults::FONT_SIZE)
+            .color(defaults::FOREGROUND)
     }
 
     fn label_color(&self, value: impl Into<String>, color: Color) -> Text<'static> {
         text_widget(value.into())
-            .size(self.config.font.size)
+            .size(defaults::FONT_SIZE)
             .color(color)
     }
 
@@ -1060,13 +834,13 @@ impl App {
     }
 
     fn text_width(&self, value: &str) -> f32 {
-        let char_width = (self.config.font.size * 0.615).max(6.0);
+        let char_width = (defaults::FONT_SIZE * 0.615).max(6.0);
         value.chars().count() as f32 * char_width
     }
 
     fn module_width(&self, module: ModuleId) -> f32 {
-        let char_width = (self.config.font.size * 0.615).max(6.0);
-        let padding = 2.0 * self.config.style.module_padding_x as f32;
+        let char_width = (defaults::FONT_SIZE * 0.615).max(6.0);
+        let padding = 2.0 * defaults::STYLE.module_padding_x as f32;
         match module {
             ModuleId::Workspaces => {
                 let active_output = self.bar_output.clone().or_else(|| {
@@ -1084,7 +858,7 @@ impl App {
                     })
                     .map(|workspace| {
                         let chars = workspace.name.chars().count().max(1) as f32;
-                        let style = self.config.style;
+                        let style = defaults::STYLE;
                         (chars * char_width + 2.0 * style.workspace_padding_x as f32)
                             .max(style.workspace_min_width as f32)
                     })
@@ -1118,16 +892,6 @@ impl App {
                 self.text_width(text) + padding
             }
             ModuleId::Pulseaudio => self.text_width(&self.audio.label()) + padding,
-            ModuleId::Microphone => self
-                .microphone
-                .as_ref()
-                .map(|microphone| self.text_width(&microphone.label()) + padding)
-                .unwrap_or(0.0),
-            ModuleId::Battery => self
-                .battery
-                .as_ref()
-                .map(|battery| self.text_width(&battery.label()) + padding)
-                .unwrap_or(0.0),
             ModuleId::Cpu => self.text_width(&format!("{}% ", self.cpu)) + padding,
             ModuleId::Memory => self.text_width(&format!("{}% ", self.memory)) + padding,
             ModuleId::Tray => {
@@ -1135,19 +899,13 @@ impl App {
                 if count == 0 {
                     0.0
                 } else {
-                    let icon_size = self.config.tray.icon_size as f32;
-                    let spacing = self.config.tray.spacing as f32;
+                    let icon_size = defaults::TRAY_ICON_SIZE as f32;
+                    let spacing = defaults::TRAY_SPACING as f32;
                     count as f32 * icon_size + (count.saturating_sub(1)) as f32 * spacing + padding
                 }
             }
             ModuleId::Network => self.text_width(self.network.kind.icon()) + padding,
             ModuleId::Language => self.text_width(&self.language) + padding,
-            ModuleId::Custom(index) => self
-                .custom_outputs
-                .get(index)
-                .filter(|output| !output.is_empty())
-                .map(|output| self.text_width(output) + padding)
-                .unwrap_or(0.0),
         }
     }
 
@@ -1156,9 +914,9 @@ impl App {
             return None;
         }
         let regions = [
-            (&self.config.modules.left[..], 0u8),
-            (&self.config.modules.center[..], 1u8),
-            (&self.config.modules.right[..], 2u8),
+            (defaults::LEFT_MODULES, 0u8),
+            (defaults::CENTER_MODULES, 1u8),
+            (defaults::RIGHT_MODULES, 2u8),
         ];
         for (region, kind) in regions {
             let Some(index) = region.iter().position(|module| *module == target) else {
@@ -1187,18 +945,18 @@ impl App {
             .iter()
             .filter(|item| item.icon.is_some())
             .position(|item| item.service == service && item.path == path)?;
-        let icon_size = self.config.tray.icon_size as f32;
-        let spacing = self.config.tray.spacing as f32;
+        let icon_size = defaults::TRAY_ICON_SIZE as f32;
+        let spacing = defaults::TRAY_SPACING as f32;
         Some(
             module_x
-                + self.config.style.module_padding_x as f32
+                + defaults::STYLE.module_padding_x as f32
                 + index as f32 * (icon_size + spacing)
                 + icon_size / 2.0,
         )
     }
 
     fn tray_item_height(&self) -> f32 {
-        (self.config.font.size * 1.46).ceil() + 10.0
+        (defaults::FONT_SIZE * 1.46).ceil() + 10.0
     }
 
     fn tray_menu_size(&self, menu: &TrayMenuPopup) -> (u32, u32) {
@@ -1208,8 +966,8 @@ impl App {
             .map(|items| items.iter().filter(|item| item.visible).collect())
             .unwrap_or_default();
         let has_back = menu.levels.len() > 1;
-        let char_width = (self.config.font.size * 0.615).max(6.0);
-        let style = self.config.style;
+        let char_width = (defaults::FONT_SIZE * 0.615).max(6.0);
+        let style = defaults::STYLE;
         let item_height = self.tray_item_height();
         let separator_height = style.tray_menu_padding as f32 * 1.5;
         let mut max_chars = if has_back { 4usize } else { 1usize };
@@ -1274,35 +1032,18 @@ impl App {
     }
 
     fn mpris_popup_size(&self) -> (u32, u32) {
-        let font_size = self.config.font.size;
-        let mpris = self.config.mpris;
-        let width = mpris
-            .width
-            .unwrap_or_else(|| ((font_size * 29.0).round() as u32).max(340));
-        let height = mpris.height.unwrap_or_else(|| {
-            let line_height = (font_size * 1.46).ceil() as u32;
-            let icon_size = (font_size + 2.0).max(14.0).ceil() as u32;
-            let control_height = icon_size + 10;
-            // Original layout height without padding (padding was 12px * 2).
-            let mut height = ((font_size * 12.5).round() as u32) + 4;
-            if !mpris.show_album {
-                height = height.saturating_sub(line_height);
-            }
-            if !mpris.show_progress {
-                height = height.saturating_sub(line_height + 10);
-            }
-            if !mpris.show_controls {
-                height = height.saturating_sub(control_height + 10);
-            }
-            if mpris.show_art && self.mpris_art.is_some() {
-                height += mpris.art_size.saturating_sub(3 * line_height);
-            }
-            if mpris.show_player_picker && self.mpris_players.len() > 1 {
-                height += line_height + 6;
-            }
-            height + 2 * mpris.padding
-        });
-        (width, height)
+        let font_size = defaults::FONT_SIZE;
+        let width = ((font_size * 29.0).round() as u32).max(340);
+        let line_height = (font_size * 1.46).ceil() as u32;
+        // Original layout height without padding (padding is 12px * 2).
+        let mut height = ((font_size * 12.5).round() as u32) + 4;
+        if self.mpris_art.is_some() {
+            height += defaults::MPRIS_ART_SIZE.saturating_sub(3 * line_height);
+        }
+        if self.mpris_players.len() > 1 {
+            height += line_height + 6;
+        }
+        (width, height + 2 * defaults::MPRIS_PADDING)
     }
 
     fn tooltip_lines(&self, kind: TooltipKind) -> Vec<String> {
@@ -1317,24 +1058,14 @@ impl App {
                 }
             }
             TooltipKind::Pulse => vec![self.audio.tooltip()],
-            TooltipKind::Microphone => self
-                .microphone
-                .as_ref()
-                .map(|microphone| vec![microphone.tooltip()])
-                .unwrap_or_else(|| vec!["No microphone".to_string()]),
-            TooltipKind::Battery => self
-                .battery
-                .as_ref()
-                .map(|battery| battery.tooltip_lines())
-                .unwrap_or_else(|| vec!["No battery".to_string()]),
             TooltipKind::Cpu => vec![format!("CPU usage: {}%", self.cpu)],
             TooltipKind::Memory => vec![format!("Memory usage: {}%", self.memory)],
         }
     }
 
     fn wrapped_tooltip_lines(&self, kind: TooltipKind) -> Vec<String> {
-        let style = self.config.style;
-        let char_width = (self.config.font.size * 0.6).max(6.0);
+        let style = defaults::STYLE;
+        let char_width = (defaults::FONT_SIZE * 0.6).max(6.0);
         let inner_width = style
             .tooltip_max_width
             .saturating_sub(2 * style.tooltip_padding_x + 2 * style.border_width + 4)
@@ -1351,14 +1082,14 @@ impl App {
     }
 
     fn tooltip_size(&self, kind: TooltipKind) -> (u32, u32) {
-        let style = self.config.style;
+        let style = defaults::STYLE;
         match kind {
             TooltipKind::Clock => {
-                let cell_width = (self.config.font.size * 2.0).max(26.0);
+                let cell_width = (defaults::FONT_SIZE * 2.0).max(26.0);
                 let width = (cell_width * 7.0).ceil() as u32
                     + 2 * style.tooltip_padding_x
                     + 2 * style.border_width;
-                let height = (self.config.font.size * 12.0).ceil() as u32
+                let height = (defaults::FONT_SIZE * 12.0).ceil() as u32
                     + 2 * style.tooltip_padding_y
                     + 2 * style.border_width
                     + 16;
@@ -1371,14 +1102,14 @@ impl App {
                     .map(|line| line.chars().count())
                     .max()
                     .unwrap_or(1);
-                let char_width = (self.config.font.size * 0.6).max(6.0);
+                let char_width = (defaults::FONT_SIZE * 0.6).max(6.0);
                 let width = ((max_chars as f32 * char_width).ceil() as u32
                     + 2 * style.tooltip_padding_x
                     + 2 * style.border_width
                     + 4)
                 .min(style.tooltip_max_width)
                 .max(44);
-                let line_height = (self.config.font.size * 1.46).ceil() as u32;
+                let line_height = (defaults::FONT_SIZE * 1.46).ceil() as u32;
                 let height = lines.len() as u32 * line_height
                     + 2 * style.tooltip_padding_y
                     + 2 * style.border_width;
@@ -1405,7 +1136,7 @@ impl App {
         let max_left = (screen_width - width as f32 - 4.0).max(4.0);
         let left = (cursor_x - width as f32 / 2.0).round().clamp(4.0, max_left) as i32;
         // Sway places overlay layer surfaces below the top layer's exclusive
-        // zone (the configured bar height), so a 4px margin lands 4px below it.
+        // zone (the bar height), so a 4px margin lands 4px below it.
         let top = 4i32;
 
         let settings = NewLayerShellSettings {
@@ -1449,7 +1180,7 @@ impl App {
         let max_left = (screen_width - width as f32 - 4.0).max(4.0);
         let left = (anchor_x - width as f32 / 2.0).round().clamp(4.0, max_left) as i32;
         // Sway places overlay layer surfaces below the top layer's exclusive
-        // zone (the configured bar height), so a 4px margin lands 4px below it.
+        // zone (the bar height), so a 4px margin lands 4px below it.
         let top = 4i32;
 
         let settings = NewLayerShellSettings {
@@ -1557,9 +1288,9 @@ impl App {
     }
 
     fn view_bar(&self) -> Element<'_, Message> {
-        let left = self.view_region(&self.config.modules.left);
-        let center = self.view_region(&self.config.modules.center);
-        let right = self.view_region(&self.config.modules.right);
+        let left = self.view_region(defaults::LEFT_MODULES);
+        let center = self.view_region(defaults::CENTER_MODULES);
+        let right = self.view_region(defaults::RIGHT_MODULES);
 
         let content = stack![
             container_widget(
@@ -1579,8 +1310,8 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let border_color = self.config.colors.border;
-        let border_width = self.config.style.border_width;
+        let border_color = defaults::BORDER;
+        let border_width = defaults::STYLE.border_width;
         // The actual `border-bottom: 1px solid @overlay` line.
         let overlay_line = container_widget(Space::new())
             .width(Length::Fill)
@@ -1597,8 +1328,8 @@ impl App {
             overlay_line,
         ];
 
-        let background = self.config.colors.background;
-        let foreground = self.config.colors.foreground;
+        let background = defaults::BACKGROUND;
+        let foreground = defaults::FOREGROUND;
         container_widget(layout)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1676,62 +1407,18 @@ impl App {
                     .on_exit(Message::TooltipExit(TooltipKind::Pulse))
                     .into(),
             ),
-            ModuleId::Microphone => self.microphone.as_ref().map(|microphone| {
-                mouse_area(self.module(self.label(microphone.label())))
-                    .on_press(Message::MicrophoneClick)
-                    .on_scroll(|delta| {
-                        let up = match delta {
-                            ScrollDelta::Lines { y, .. } => y > 0.0,
-                            ScrollDelta::Pixels { y, .. } => y > 0.0,
-                        };
-                        Message::MicrophoneScroll(up)
-                    })
-                    .on_enter(Message::TooltipEnter(TooltipKind::Microphone))
-                    .on_exit(Message::TooltipExit(TooltipKind::Microphone))
-                    .into()
-            }),
-            ModuleId::Battery => self.battery.as_ref().map(|battery| {
-                let color = if battery.status == "Charging" {
-                    self.config.colors.foreground
-                } else if battery.capacity <= self.config.battery.critical {
-                    self.config.style.urgent_foreground
-                } else if battery.capacity <= self.config.battery.warning {
-                    self.config.colors.light
-                } else {
-                    self.config.colors.foreground
-                };
-                let area = mouse_area(self.module(self.label_color(battery.label(), color)))
-                    .on_enter(Message::TooltipEnter(TooltipKind::Battery))
-                    .on_exit(Message::TooltipExit(TooltipKind::Battery));
-                let area = if self.config.battery.click_command.is_some() {
-                    area.on_press(Message::BatteryClick)
-                } else {
-                    area
-                };
-                area.into()
-            }),
-            ModuleId::Cpu => {
-                let area = mouse_area(self.module(self.label(format!("{}% ", self.cpu))))
+            ModuleId::Cpu => Some(
+                mouse_area(self.module(self.label(format!("{}% ", self.cpu))))
                     .on_enter(Message::TooltipEnter(TooltipKind::Cpu))
-                    .on_exit(Message::TooltipExit(TooltipKind::Cpu));
-                let area = if self.config.cpu.click_command.is_some() {
-                    area.on_press(Message::CpuClick)
-                } else {
-                    area
-                };
-                Some(area.into())
-            }
-            ModuleId::Memory => {
-                let area = mouse_area(self.module(self.label(format!("{}% ", self.memory))))
+                    .on_exit(Message::TooltipExit(TooltipKind::Cpu))
+                    .into(),
+            ),
+            ModuleId::Memory => Some(
+                mouse_area(self.module(self.label(format!("{}% ", self.memory))))
                     .on_enter(Message::TooltipEnter(TooltipKind::Memory))
-                    .on_exit(Message::TooltipExit(TooltipKind::Memory));
-                let area = if self.config.memory.click_command.is_some() {
-                    area.on_press(Message::MemoryClick)
-                } else {
-                    area
-                };
-                Some(area.into())
-            }
+                    .on_exit(Message::TooltipExit(TooltipKind::Memory))
+                    .into(),
+            ),
             ModuleId::Tray => self.view_tray(),
             ModuleId::Network => Some(
                 mouse_area(self.module(self.label(self.network.kind.icon().to_string())))
@@ -1746,25 +1433,6 @@ impl App {
                     .on_exit(Message::TooltipExit(TooltipKind::Language))
                     .into(),
             ),
-            ModuleId::Custom(index) => {
-                let output = self.custom_outputs.get(index)?.clone();
-                if output.is_empty() {
-                    return None;
-                }
-                let area = mouse_area(self.module(self.label(output)));
-                let area = if self
-                    .config
-                    .custom
-                    .get(index)
-                    .and_then(|module| module.click_command.as_ref())
-                    .is_some()
-                {
-                    area.on_press(Message::CustomClick(index))
-                } else {
-                    area
-                };
-                Some(area.into())
-            }
         }
     }
 
@@ -1776,13 +1444,13 @@ impl App {
                 .map(|workspace| workspace.output.clone())
         });
 
-        let foreground = self.config.colors.foreground;
-        let background = self.config.colors.background;
-        let style = self.config.style;
+        let foreground = defaults::FOREGROUND;
+        let background = defaults::BACKGROUND;
+        let style = defaults::STYLE;
         let hover_background = style.hover_background;
         let pressed_background = style.pressed_background;
         let urgent_foreground = style.urgent_foreground;
-        let char_width = (self.config.font.size * 0.615).max(6.0);
+        let char_width = (defaults::FONT_SIZE * 0.615).max(6.0);
 
         let workspace_buttons: Vec<Element<'_, Message>> = self
             .workspaces
@@ -1866,7 +1534,7 @@ impl App {
         if self.tray.is_empty() {
             return None;
         }
-        let icon_size = Length::Fixed(self.config.tray.icon_size as f32);
+        let icon_size = Length::Fixed(defaults::TRAY_ICON_SIZE as f32);
         let tray_items: Vec<Element<'_, Message>> = self
             .tray
             .iter()
@@ -1908,7 +1576,7 @@ impl App {
         Some(
             self.module(
                 row(tray_items)
-                    .spacing(self.config.tray.spacing)
+                    .spacing(defaults::TRAY_SPACING)
                     .align_y(Alignment::Center),
             ),
         )
@@ -1921,14 +1589,14 @@ impl App {
         active: bool,
         message: Option<Message>,
     ) -> Element<'static, Message> {
-        let foreground = self.config.colors.foreground;
-        let border = self.config.colors.border;
-        let style = self.config.style;
+        let foreground = defaults::FOREGROUND;
+        let border = defaults::BORDER;
+        let style = defaults::STYLE;
         let dim = style.disabled_foreground;
         let hover_background = style.hover_background;
         let pressed_background = style.pressed_background;
         let text_color = if enabled { foreground } else { dim };
-        let icon_size = (self.config.font.size + 2.0).max(14.0);
+        let icon_size = (defaults::FONT_SIZE + 2.0).max(14.0);
 
         button_widget(text_widget(icon).size(icon_size).color(text_color))
             .padding(Padding {
@@ -1961,17 +1629,16 @@ impl App {
     }
 
     fn view_mpris_popup(&self) -> Element<'_, Message> {
-        let background = self.config.colors.background;
-        let foreground = self.config.colors.foreground;
-        let light = self.config.colors.light;
-        let border = self.config.colors.border;
-        let font_size = self.config.font.size;
-        let mpris_config = self.config.mpris;
-        let style = self.config.style;
+        let background = defaults::BACKGROUND;
+        let foreground = defaults::FOREGROUND;
+        let light = defaults::LIGHT;
+        let border = defaults::BORDER;
+        let font_size = defaults::FONT_SIZE;
+        let style = defaults::STYLE;
         let hover_background = style.hover_background;
         let pressed_background = style.pressed_background;
         let (popup_width, _) = self.mpris_popup_size();
-        let inner_width = (popup_width as f32 - 2.0 * mpris_config.padding as f32).max(40.0);
+        let inner_width = (popup_width as f32 - 2.0 * defaults::MPRIS_PADDING as f32).max(40.0);
         let max_chars = |size: f32| -> usize {
             ((inner_width / (size * 0.615).max(6.0)).floor() as usize).max(6)
         };
@@ -2124,59 +1791,44 @@ impl App {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center);
-                if mpris_config.show_shuffle_loop {
-                    if let Some(shuffle) = info.shuffle {
-                        controls = controls.push(self.control_button(
-                            "󰒝",
-                            info.can_control,
-                            shuffle,
-                            Some(Message::MprisShuffle),
-                        ));
-                    }
-                    if let Some(loop_status) = &info.loop_status {
-                        let (icon, active) = match loop_status.as_str() {
-                            "Track" => ("󰑡", true),
-                            "Playlist" => ("󰑣", true),
-                            _ => ("󰑖", false),
-                        };
-                        controls = controls.push(self.control_button(
-                            icon,
-                            info.can_control,
-                            active,
-                            Some(Message::MprisLoop),
-                        ));
-                    }
+                if let Some(shuffle) = info.shuffle {
+                    controls = controls.push(self.control_button(
+                        "󰒝",
+                        info.can_control,
+                        shuffle,
+                        Some(Message::MprisShuffle),
+                    ));
+                }
+                if let Some(loop_status) = &info.loop_status {
+                    let (icon, active) = match loop_status.as_str() {
+                        "Track" => ("󰑡", true),
+                        "Playlist" => ("󰑣", true),
+                        _ => ("󰑖", false),
+                    };
+                    controls = controls.push(self.control_button(
+                        icon,
+                        info.can_control,
+                        active,
+                        Some(Message::MprisLoop),
+                    ));
                 }
 
-                let status_text = if mpris_config.show_player && !info.player.is_empty() {
-                    let player = truncate_chars(
-                        &info.player,
-                        max_chars(font_size).saturating_sub(12).max(6),
-                    );
-                    format!("{} {} · {player}", info.status_icon(), info.status_label())
-                } else {
-                    format!("{} {}", info.status_icon(), info.status_label())
-                };
-                let mut track_info = column![
+                let status_text = format!("{} {}", info.status_icon(), info.status_label());
+                let track_info = column![
                     text_widget(title_text)
                         .size(font_size + 2.0)
                         .color(title_color),
                     self.label_color(artist_text, foreground),
+                    self.label_color(album_text, border),
                 ];
-                if mpris_config.show_album {
-                    track_info = track_info.push(self.label_color(album_text, border));
-                }
-                let art_handle = if mpris_config.show_art {
-                    self.mpris_art
-                        .as_ref()
-                        .filter(|(url, _)| info.art_url.as_deref() == Some(url.as_str()))
-                        .map(|(_, handle)| handle.clone())
-                } else {
-                    None
-                };
+                let art_handle = self
+                    .mpris_art
+                    .as_ref()
+                    .filter(|(url, _)| info.art_url.as_deref() == Some(url.as_str()))
+                    .map(|(_, handle)| handle.clone());
                 let track_info: Element<'_, Message> = match art_handle {
                     Some(handle) => {
-                        let art_size = Length::Fixed(mpris_config.art_size as f32);
+                        let art_size = Length::Fixed(defaults::MPRIS_ART_SIZE as f32);
                         row![
                             image(handle)
                                 .width(art_size)
@@ -2199,7 +1851,7 @@ impl App {
                     ]
                     .align_y(Alignment::Center),
                 ];
-                if mpris_config.show_player_picker && self.mpris_players.len() > 1 {
+                if self.mpris_players.len() > 1 {
                     let mut picker = row![].spacing(6).align_y(Alignment::Center);
                     for player in &self.mpris_players {
                         let selected = player.bus_name == info.bus_name;
@@ -2243,21 +1895,17 @@ impl App {
                 }
                 content = content
                     .push(Space::new().height(Length::Fixed(8.0)))
-                    .push(track_info);
-                if mpris_config.show_progress {
-                    content = content
-                        .push(Space::new().height(Length::Fixed(8.0)))
-                        .push(progress_bar)
-                        .push(Space::new().height(Length::Fixed(4.0)))
-                        .push(time_row);
-                }
-                if mpris_config.show_controls {
-                    content = content.push(Space::new().height(Length::Fixed(10.0))).push(
+                    .push(track_info)
+                    .push(Space::new().height(Length::Fixed(8.0)))
+                    .push(progress_bar)
+                    .push(Space::new().height(Length::Fixed(4.0)))
+                    .push(time_row)
+                    .push(Space::new().height(Length::Fixed(10.0)))
+                    .push(
                         container_widget(controls)
                             .width(Length::Fill)
                             .center_x(Length::Fill),
                     );
-                }
                 content.into()
             }
         };
@@ -2266,10 +1914,10 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                top: mpris_config.padding as f32,
-                right: mpris_config.padding as f32,
-                bottom: mpris_config.padding as f32,
-                left: mpris_config.padding as f32,
+                top: defaults::MPRIS_PADDING as f32,
+                right: defaults::MPRIS_PADDING as f32,
+                bottom: defaults::MPRIS_PADDING as f32,
+                left: defaults::MPRIS_PADDING as f32,
             })
             .style(move |_theme| container::Style {
                 background: Some(background.into()),
@@ -2292,17 +1940,17 @@ impl App {
         let items = menu.levels.last().cloned().unwrap_or_default();
         let has_back = menu.levels.len() > 1;
 
-        let background = self.config.colors.background;
-        let foreground = self.config.colors.foreground;
-        let border = self.config.colors.border;
-        let style = self.config.style;
+        let background = defaults::BACKGROUND;
+        let foreground = defaults::FOREGROUND;
+        let border = defaults::BORDER;
+        let style = defaults::STYLE;
         let hover_background = style.hover_background;
         let pressed_background = style.pressed_background;
         let disabled_foreground = style.disabled_foreground;
         let menu_padding = style.tray_menu_padding as f32;
         let item_padding = style.tray_menu_item_padding as f32;
         let separator_height = menu_padding * 1.5;
-        let font_size = self.config.font.size;
+        let font_size = defaults::FONT_SIZE;
         let char_width = (font_size * 0.615).max(6.0);
         let max_chars = (((popup_width as f32
             - 2.0 * menu_padding
@@ -2468,10 +2116,10 @@ impl App {
             }
         };
 
-        let background = self.config.colors.background;
-        let foreground = self.config.colors.foreground;
-        let border = self.config.colors.border;
-        let style = self.config.style;
+        let background = defaults::BACKGROUND;
+        let foreground = defaults::FOREGROUND;
+        let border = defaults::BORDER;
+        let style = defaults::STYLE;
         container_widget(content)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2501,11 +2149,11 @@ impl App {
         let year = today.year();
         let month = today.month();
 
-        let font_size = self.config.font.size;
+        let font_size = defaults::FONT_SIZE;
         let cell_width = (font_size * 2.0).max(26.0);
-        let light = self.config.colors.light;
-        let foreground = self.config.colors.foreground;
-        let dim = self.config.colors.border;
+        let light = defaults::LIGHT;
+        let foreground = defaults::FOREGROUND;
+        let dim = defaults::BORDER;
 
         let header = text_widget(format!("{} {}", year, month_name(month)))
             .size((font_size + 3.0).max(14.0))
@@ -2569,7 +2217,6 @@ impl Drop for App {
         self.clock_cancel.cancel();
         self.system_cancel.cancel();
         self.audio_cancel.cancel();
-        self.custom_cancel.cancel();
     }
 }
 
@@ -2579,33 +2226,6 @@ fn spawn_shell(command: String) {
             eprintln!("retushell: failed to launch `{command}`: {error}");
         }
     });
-}
-
-fn spawn_config_watcher(
-    tx: UnboundedSender<Message>,
-    explicit_config: Option<PathBuf>,
-    path: PathBuf,
-) {
-    std::thread::Builder::new()
-        .name("config-watcher".into())
-        .spawn(move || {
-            let modified = |path: &PathBuf| {
-                std::fs::metadata(path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-            };
-            let mut last = modified(&path);
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-                let current = modified(&path);
-                if current != last {
-                    last = current;
-                    let result = config::load(explicit_config.as_deref());
-                    let _ = tx.unbounded_send(Message::ConfigReloaded(result));
-                }
-            }
-        })
-        .ok();
 }
 
 fn wrap_line(line: &str, max_chars: usize, out: &mut Vec<String>) {
