@@ -36,8 +36,9 @@ in {
   config = lib.mkIf cfg.enable {
     home.packages = [cfg.package];
 
-    xdg.configFile."retushell/config.toml".source =
-      (pkgs.formats.toml {}).generate "retushell-config.toml" cfg.settings;
+    xdg.configFile."retushell/config.toml" = lib.mkIf (cfg.settings != {}) {
+      source = (pkgs.formats.toml {}).generate "retushell-config.toml" cfg.settings;
+    };
 
     systemd.user.services = lib.mkIf cfg.service.enable {
       retushell = {
@@ -45,6 +46,7 @@ in {
           Description = "retushell Wayland status bar";
           PartOf = ["graphical-session.target"];
           After = ["graphical-session.target"];
+          ConditionEnvironment = "WAYLAND_DISPLAY";
         };
         Service = {
           ExecStart = "${cfg.package}/bin/retushell";

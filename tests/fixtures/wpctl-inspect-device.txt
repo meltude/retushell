@@ -1,0 +1,3 @@
+Id 42, type PipeWire:Interface:Node
+  * node.description = ""
+    device.description = "USB Headset"

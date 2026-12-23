@@ -1,0 +1,4 @@
+[
+  {"type": "pointer", "xkb_active_layout_name": "Should Ignore"},
+  {"type": "keyboard", "xkb_layout_names": ["English (US)", "Russian"], "xkb_active_layout_name": "English (US)"}
+]

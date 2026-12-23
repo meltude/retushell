@@ -1,0 +1,16 @@
+{
+  "type": "root",
+  "nodes": [
+    {
+      "type": "output",
+      "nodes": [
+        {"type": "workspace", "nodes": [
+          {"type": "con", "name": "unfocused", "focused": false}
+        ]},
+        {"type": "workspace", "nodes": [
+          {"type": "con", "name": "Focused Window", "focused": true}
+        ]}
+      ]
+    }
+  ]
+}

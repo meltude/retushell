@@ -35,6 +35,11 @@ development headers plus a C compiler. Using the Nix dev shell:
 just build       # cargo build --release
 just run         # build and run ./target/release/retushell
 just check       # cargo check
+just test        # cargo test
+just fmt         # cargo fmt
+just clippy      # cargo clippy --all-targets -- -D warnings
+just ci          # fmt-check + clippy + test
+just diagnose    # build and print resolved config/tools
 just clean       # cargo clean + remove ./result
 ```
 
@@ -92,7 +97,9 @@ click_command = "foot -e 'curl wttr.in'"
 
 The command runs through `sh -c`; its first non-empty stdout line is displayed.
 `interval_ms` defaults to 30000 and is validated like other intervals.
-`click_command` is optional and runs on left click.
+Commands are killed after 5 seconds (including child processes) and stdout is
+bounded so a stuck or noisy command cannot hang the bar. `click_command` is
+optional and runs on left click in a detached process without inherited stdio.
 
 ### Colors
 
@@ -158,17 +165,24 @@ output = "DP-1"        # optional; CLI OUTPUT argument takes precedence
 tooltip_delay_ms = 350
 ```
 
-Validate a config without launching the bar:
+Validate a config without launching the bar, or inspect the resolved
+environment and executable paths:
 
 ```sh
 retushell --validate-config
 retushell --validate-config --config ~/.config/retushell/config.toml
+retushell --diagnose
+retushell --version
 ```
 
 The config file is watched while retushell runs. Valid changes reload
 automatically; invalid edits are logged and ignored while the previous config
-stays active. `general.height`, `general.output`, font, interval, and custom
-worker changes require a restart and are reported in the log.
+stays active. Styles, colors, modules, popup options, click commands, and clock
+formats apply live. Changed clock/system/audio intervals and custom module
+definitions restart their workers with the new settings (stale custom-module
+updates from the previous generation are ignored). `general.height`,
+`general.output`, and font changes are startup-only: they are reported in the
+log and the running values are kept until retushell is restarted.
 
 ### MPRIS popup
 
@@ -276,6 +290,14 @@ hjem.users.alice.programs.retushell = {
   service.enable = true;
 };
 ```
+
+`settings` is rendered to `~/.config/retushell/config.toml` only when non-empty,
+so leaving it unset does not overwrite a manually maintained config file. The
+systemd user service starts with `graphical-session.target` and uses
+`ConditionEnvironment=WAYLAND_DISPLAY`; ensure Sway imports
+`WAYLAND_DISPLAY` into the systemd user manager (for example
+`dbus-update-activation-environment --systemd WAYLAND_DISPLAY SWAYSOCK`) or the
+unit will remain inactive.
 
 A standalone unit file is also available at
 [`contrib/retushell.service`](./contrib/retushell.service).

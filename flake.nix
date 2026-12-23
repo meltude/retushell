@@ -26,6 +26,7 @@
               ./Cargo.toml
               ./Cargo.lock
               ./src
+              ./tests
               ./config.example.toml
             ];
           };
@@ -116,6 +117,8 @@
             packages = with pkgs; [
               cargo
               rustc
+              rustfmt
+              clippy
               just
               pkg-config
               libxkbcommon

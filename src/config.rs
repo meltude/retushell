@@ -149,7 +149,7 @@ impl Default for Colors {
 
 #[derive(Debug, Clone)]
 pub struct FontConfig {
-    pub family: &'static str,
+    pub family: String,
     pub size: f32,
     pub path: Option<PathBuf>,
 }
@@ -180,7 +180,7 @@ impl Default for Modules {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockConfig {
     pub format: String,
     pub alt_format: String,
@@ -421,7 +421,7 @@ impl Default for Config {
             height: DEFAULT_BAR_HEIGHT,
             tooltip_delay_ms: DEFAULT_TOOLTIP_DELAY_MS,
             font: FontConfig {
-                family: leak(DEFAULT_FONT_FAMILY.to_string()),
+                family: DEFAULT_FONT_FAMILY.to_string(),
                 size: DEFAULT_FONT_SIZE,
                 path: None,
             },
@@ -444,6 +444,63 @@ impl Default for Config {
             custom: Vec::new(),
         }
     }
+}
+
+/// Classifies how a newly parsed configuration differs from the running one.
+///
+/// * `startup_only`: fields baked into the layer surface, font atlas, or
+///   placement when the process starts. They are preserved from the running
+///   config until retushell is restarted.
+/// * worker fields: polling workers that need to be cancelled and respawned.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReloadChanges {
+    pub startup_only: bool,
+    pub clock_worker: bool,
+    pub system_worker: bool,
+    pub audio_worker: bool,
+    pub custom_workers: bool,
+}
+
+impl ReloadChanges {
+    pub fn worker_restart_required(self) -> bool {
+        self.clock_worker || self.system_worker || self.audio_worker || self.custom_workers
+    }
+}
+
+impl Config {
+    pub fn reload_changes(&self, next: &Config) -> ReloadChanges {
+        ReloadChanges {
+            startup_only: self.output != next.output
+                || self.height != next.height
+                || self.font.family != next.font.family
+                || self.font.size != next.font.size
+                || self.font.path != next.font.path,
+            clock_worker: self.clock != next.clock
+                || self.intervals.clock_ms != next.intervals.clock_ms,
+            system_worker: self.intervals.system_ms != next.intervals.system_ms
+                || self.intervals.network_ms != next.intervals.network_ms,
+            audio_worker: self.intervals.audio_ms != next.intervals.audio_ms
+                || self.intervals.audio_description_ms != next.intervals.audio_description_ms,
+            custom_workers: !custom_modules_equal(&self.custom, &next.custom),
+        }
+    }
+
+    /// Restores fields that cannot be changed without recreating the layer
+    /// surface/process, so the rest of a reload can still be applied safely.
+    pub fn preserve_startup_fields(&mut self, running: &Config) {
+        self.output = running.output.clone();
+        self.height = running.height;
+        self.font = running.font.clone();
+    }
+}
+
+fn custom_modules_equal(left: &[CustomModule], right: &[CustomModule]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.name == right.name
+                && left.command == right.command
+                && left.interval_ms == right.interval_ms
+        })
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -714,8 +771,16 @@ pub fn parse(contents: &str) -> Result<Config, String> {
     });
 
     let colors = Colors {
-        background: parse_color("colors.background", raw.colors.background, defaults.colors.background)?,
-        foreground: parse_color("colors.foreground", raw.colors.foreground, defaults.colors.foreground)?,
+        background: parse_color(
+            "colors.background",
+            raw.colors.background,
+            defaults.colors.background,
+        )?,
+        foreground: parse_color(
+            "colors.foreground",
+            raw.colors.foreground,
+            defaults.colors.foreground,
+        )?,
         light: parse_color("colors.light", raw.colors.light, defaults.colors.light)?,
         border: parse_color("colors.border", raw.colors.border, defaults.colors.border)?,
     };
@@ -726,11 +791,7 @@ pub fn parse(contents: &str) -> Result<Config, String> {
         if name.is_empty() {
             return Err("custom module name must not be empty".to_string());
         }
-        let command = parse_command(
-            &format!("custom.{name}.command"),
-            raw_custom.command,
-            "",
-        )?;
+        let command = parse_command(&format!("custom.{name}.command"), raw_custom.command, "")?;
         let interval_ms = parse_interval(
             &format!("custom.{name}.interval_ms"),
             raw_custom.interval_ms,
@@ -760,11 +821,7 @@ pub fn parse(contents: &str) -> Result<Config, String> {
     };
 
     let clock = ClockConfig {
-        format: parse_clock_format(
-            "clock.format",
-            raw.clock.format,
-            &defaults.clock.format,
-        )?,
+        format: parse_clock_format("clock.format", raw.clock.format, &defaults.clock.format)?,
         alt_format: parse_clock_format(
             "clock.alt_format",
             raw.clock.alt_format,
@@ -772,10 +829,7 @@ pub fn parse(contents: &str) -> Result<Config, String> {
         )?,
     };
 
-    let volume_step = raw
-        .audio
-        .volume_step
-        .unwrap_or(defaults.audio.volume_step);
+    let volume_step = raw.audio.volume_step.unwrap_or(defaults.audio.volume_step);
     if !(1..=100).contains(&volume_step) {
         return Err(format!(
             "audio.volume_step must be between 1 and 100 (got {volume_step})"
@@ -834,20 +888,20 @@ pub fn parse(contents: &str) -> Result<Config, String> {
     };
 
     let mpris_width = raw.mpris.width;
-    if let Some(width) = mpris_width {
-        if !(160..=2000).contains(&width) {
-            return Err(format!(
-                "mpris.width must be between 160 and 2000 (got {width})"
-            ));
-        }
+    if let Some(width) = mpris_width
+        && !(160..=2000).contains(&width)
+    {
+        return Err(format!(
+            "mpris.width must be between 160 and 2000 (got {width})"
+        ));
     }
     let mpris_height = raw.mpris.height;
-    if let Some(height) = mpris_height {
-        if !(80..=1200).contains(&height) {
-            return Err(format!(
-                "mpris.height must be between 80 and 1200 (got {height})"
-            ));
-        }
+    if let Some(height) = mpris_height
+        && !(80..=1200).contains(&height)
+    {
+        return Err(format!(
+            "mpris.height must be between 80 and 1200 (got {height})"
+        ));
     }
     let mpris_padding = raw.mpris.padding.unwrap_or(defaults.mpris.padding);
     if mpris_padding > 64 {
@@ -897,10 +951,7 @@ pub fn parse(contents: &str) -> Result<Config, String> {
             "battery.warning must be between 0 and 100 (got {battery_warning})"
         ));
     }
-    let battery_critical = raw
-        .battery
-        .critical
-        .unwrap_or(defaults.battery.critical);
+    let battery_critical = raw.battery.critical.unwrap_or(defaults.battery.critical);
     if battery_critical > 100 {
         return Err(format!(
             "battery.critical must be between 0 and 100 (got {battery_critical})"
@@ -914,19 +965,13 @@ pub fn parse(contents: &str) -> Result<Config, String> {
     let battery = BatteryConfig {
         warning: battery_warning,
         critical: battery_critical,
-        click_command: parse_optional_command(
-            "battery.click_command",
-            raw.battery.click_command,
-        )?,
+        click_command: parse_optional_command("battery.click_command", raw.battery.click_command)?,
     };
     let cpu = CpuConfig {
         click_command: parse_optional_command("cpu.click_command", raw.cpu.click_command)?,
     };
     let memory = MemoryConfig {
-        click_command: parse_optional_command(
-            "memory.click_command",
-            raw.memory.click_command,
-        )?,
+        click_command: parse_optional_command("memory.click_command", raw.memory.click_command)?,
     };
 
     let default_style = StyleConfig::from_colors(colors);
@@ -1046,7 +1091,7 @@ pub fn parse(contents: &str) -> Result<Config, String> {
         height,
         tooltip_delay_ms,
         font: FontConfig {
-            family: leak(font_family.to_string()),
+            family: font_family.to_string(),
             size: font_size,
             path: font_path,
         },
@@ -1069,11 +1114,7 @@ pub fn parse(contents: &str) -> Result<Config, String> {
     })
 }
 
-fn parse_clock_format(
-    key: &str,
-    value: Option<String>,
-    default: &str,
-) -> Result<String, String> {
+fn parse_clock_format(key: &str, value: Option<String>, default: &str) -> Result<String, String> {
     let format = value.unwrap_or_else(|| default.to_string());
     if format.trim().is_empty() {
         return Err(format!("{key} must not be empty"));
@@ -1132,10 +1173,6 @@ fn parse_bounded_u32(
     Ok(value)
 }
 
-fn leak(value: String) -> &'static str {
-    Box::leak(value.into_boxed_str())
-}
-
 fn default_config_path() -> Option<PathBuf> {
     if let Some(config_home) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(config_home).join("retushell/config.toml"));
@@ -1148,10 +1185,10 @@ fn expand_tilde(path: &str) -> PathBuf {
         if let Some(home) = env::var_os("HOME") {
             return PathBuf::from(home);
         }
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    } else if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(path)
 }
@@ -1161,8 +1198,8 @@ fn parse_color(key: &str, value: Option<String>, default: Color) -> Result<Color
         return Ok(default);
     };
     let value = value.trim();
-    let color = csscolorparser::parse(value)
-        .map_err(|_| format!("{key}: invalid CSS color `{value}`"))?;
+    let color =
+        csscolorparser::parse(value).map_err(|_| format!("{key}: invalid CSS color `{value}`"))?;
     Ok(Color {
         r: color.r.clamp(0.0, 1.0),
         g: color.g.clamp(0.0, 1.0),
@@ -1209,7 +1246,10 @@ mod tests {
         assert_eq!(config.height, 28);
         assert_eq!(config.font.family, "Mononoki Nerd Font Propo");
         assert_eq!(config.font.size, 13.0);
-        assert_eq!(config.modules.left, vec![ModuleId::Workspaces, ModuleId::Mpris]);
+        assert_eq!(
+            config.modules.left,
+            vec![ModuleId::Workspaces, ModuleId::Mpris]
+        );
         assert_eq!(config.modules.center, vec![ModuleId::Window]);
         assert_eq!(
             config.modules.right,
@@ -1315,10 +1355,7 @@ mod tests {
             config.modules.center,
             vec![ModuleId::Window, ModuleId::Mpris]
         );
-        assert_eq!(
-            config.modules.right,
-            vec![ModuleId::Network, ModuleId::Cpu]
-        );
+        assert_eq!(config.modules.right, vec![ModuleId::Network, ModuleId::Cpu]);
         assert_eq!(config.clock.format, "%H:%M");
         assert_eq!(config.clock.alt_format, "%Y-%m-%d");
         assert_eq!(config.audio.volume_step, 5);
@@ -1412,10 +1449,7 @@ mod tests {
         assert_eq!(example.tray.spacing, defaults.tray.spacing);
         assert_eq!(example.intervals.clock_ms, defaults.intervals.clock_ms);
         assert_eq!(example.intervals.system_ms, defaults.intervals.system_ms);
-        assert_eq!(
-            example.intervals.network_ms,
-            defaults.intervals.network_ms
-        );
+        assert_eq!(example.intervals.network_ms, defaults.intervals.network_ms);
         assert_eq!(example.intervals.audio_ms, defaults.intervals.audio_ms);
         assert_eq!(
             example.intervals.audio_description_ms,
@@ -1445,7 +1479,10 @@ mod tests {
         );
         assert_eq!(example.battery.warning, defaults.battery.warning);
         assert_eq!(example.battery.critical, defaults.battery.critical);
-        assert_eq!(example.battery.click_command, defaults.battery.click_command);
+        assert_eq!(
+            example.battery.click_command,
+            defaults.battery.click_command
+        );
         assert_eq!(example.cpu.click_command, defaults.cpu.click_command);
         assert_eq!(example.memory.click_command, defaults.memory.click_command);
         assert!(example.custom.is_empty());
@@ -1500,10 +1537,7 @@ mod tests {
         );
         assert_eq!(config.battery.warning, 25);
         assert_eq!(config.battery.critical, 15);
-        assert_eq!(
-            config.battery.click_command.as_deref(),
-            Some("upower -d")
-        );
+        assert_eq!(config.battery.click_command.as_deref(), Some("upower -d"));
         assert_eq!(config.cpu.click_command.as_deref(), Some("foot -e btop"));
         assert_eq!(config.memory.click_command.as_deref(), Some("foot -e htop"));
         assert_eq!(config.style.tooltip_max_width, 400);
@@ -1548,14 +1582,8 @@ mod tests {
             config.style.hover_background != derived.hover_background,
             "explicit style.hover should override derived default"
         );
-        assert_eq!(
-            config.style.pressed_background,
-            derived.pressed_background
-        );
-        assert!(
-            config.style.hover_background.r > 0.0
-                || config.style.hover_background.g > 0.0
-        );
+        assert_eq!(config.style.pressed_background, derived.pressed_background);
+        assert!(config.style.hover_background.r > 0.0 || config.style.hover_background.g > 0.0);
     }
 
     #[test]
@@ -1654,5 +1682,74 @@ mod tests {
         let _ = fs::remove_file(&path);
         let error = load_path(&path, true).unwrap_err();
         assert!(error.contains("config file not found"));
+    }
+
+    #[test]
+    fn classifies_live_and_worker_reload_changes() {
+        let base = Config::default();
+        let mut colors = base.clone();
+        colors.colors.foreground = Color::from_rgb8(1, 2, 3);
+        assert_eq!(
+            base.reload_changes(&colors),
+            ReloadChanges::default(),
+            "colors apply live without restarting workers"
+        );
+
+        let mut startup = base.clone();
+        startup.height = 40;
+        startup.font.family = "Other Font".into();
+        let changes = base.reload_changes(&startup);
+        assert!(changes.startup_only);
+        assert!(!changes.worker_restart_required());
+
+        let mut clock = base.clone();
+        clock.clock.format = "%H:%M".into();
+        assert!(base.reload_changes(&clock).clock_worker);
+        let mut clock_interval = base.clone();
+        clock_interval.intervals.clock_ms = 1000;
+        assert!(base.reload_changes(&clock_interval).clock_worker);
+        let mut system_interval = base.clone();
+        system_interval.intervals.network_ms = 9000;
+        assert!(base.reload_changes(&system_interval).system_worker);
+        let mut audio_interval = base.clone();
+        audio_interval.intervals.audio_ms = 250;
+        assert!(base.reload_changes(&audio_interval).audio_worker);
+
+        let mut custom = base.clone();
+        custom.custom.push(CustomModule {
+            name: "weather".into(),
+            command: "echo sunny".into(),
+            interval_ms: 60_000,
+            click_command: None,
+        });
+        let changes = base.reload_changes(&custom);
+        assert!(changes.custom_workers);
+        let mut click_only = custom.clone();
+        click_only.custom[0].click_command = Some("echo click".into());
+        assert!(!custom.reload_changes(&click_only).custom_workers);
+    }
+
+    #[test]
+    fn reload_preserves_startup_fields_only() {
+        let running = Config::default();
+        let mut next = parse(
+            r##"
+            [general]
+            height = 44
+            output = "HDMI-A-1"
+            [font]
+            family = "Other"
+            size = 18
+            [colors]
+            background = "#000000"
+            "##,
+        )
+        .unwrap();
+        next.preserve_startup_fields(&running);
+        assert_eq!(next.height, running.height);
+        assert_eq!(next.output, running.output);
+        assert_eq!(next.font.family, running.font.family);
+        assert_eq!(next.font.size, running.font.size);
+        assert_eq!(next.colors.background, Color::from_rgb8(0, 0, 0));
     }
 }

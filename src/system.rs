@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -9,8 +9,9 @@ use futures::channel::mpsc::UnboundedSender;
 use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-use crate::config::{ClockConfig, Intervals};
 use crate::Message;
+use crate::config::{ClockConfig, Intervals};
+use crate::worker::Cancel;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatteryInfo {
@@ -143,27 +144,40 @@ fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
-pub fn spawn_workers(
+pub fn spawn_clock_worker(
     tx: UnboundedSender<Message>,
     clock: ClockConfig,
-    intervals: Intervals,
-) {
-    let tx_clock = tx.clone();
-    let clock_interval_ms = intervals.clock_ms;
+    interval_ms: u64,
+    cancel: Cancel,
+) -> Option<JoinHandle<()>> {
     thread::Builder::new()
         .name("clock".into())
-        .spawn(move || clock_worker(tx_clock, clock, clock_interval_ms))
-        .ok();
-
-    thread::Builder::new()
-        .name("system-stats".into())
-        .spawn(move || system_worker(tx, intervals))
-        .ok();
+        .spawn(move || clock_worker(tx, clock, interval_ms, cancel))
+        .ok()
 }
 
-fn clock_worker(tx: UnboundedSender<Message>, clock: ClockConfig, interval_ms: u64) {
+pub fn spawn_system_worker(
+    tx: UnboundedSender<Message>,
+    intervals: Intervals,
+    cancel: Cancel,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("system-stats".into())
+        .spawn(move || system_worker(tx, intervals, cancel))
+        .ok()
+}
+
+fn clock_worker(
+    tx: UnboundedSender<Message>,
+    clock: ClockConfig,
+    interval_ms: u64,
+    cancel: Cancel,
+) {
     let mut last: Option<(String, String)> = None;
     loop {
+        if cancel.is_cancelled() || tx.is_closed() {
+            break;
+        }
         let now = Local::now();
         let main = now.format(&clock.format).to_string();
         let alt = now.format(&clock.alt_format).to_string();
@@ -176,11 +190,13 @@ fn clock_worker(tx: UnboundedSender<Message>, clock: ClockConfig, interval_ms: u
             last = Some(current);
         }
         // Wake often enough to hit the next minute without visible lag.
-        thread::sleep(Duration::from_millis(interval_ms));
+        if cancel.wait(Duration::from_millis(interval_ms)) {
+            break;
+        }
     }
 }
 
-fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
+fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals, cancel: Cancel) {
     let mut prev_cpu = read_cpu();
     let mut last_cpu: Option<u8> = None;
     let mut last_memory: Option<u8> = None;
@@ -191,6 +207,9 @@ fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
     let mut next_network = Instant::now();
 
     loop {
+        if cancel.is_cancelled() || tx.is_closed() {
+            break;
+        }
         let now = Instant::now();
         let cpu = if let Some((total, idle)) = read_cpu() {
             let usage = prev_cpu.and_then(|(prev_total, prev_idle)| {
@@ -209,11 +228,11 @@ fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
             None
         };
 
-        if let Some(cpu) = cpu {
-            if last_cpu != Some(cpu) {
-                let _ = tx.unbounded_send(Message::Cpu(cpu));
-                last_cpu = Some(cpu);
-            }
+        if let Some(cpu) = cpu
+            && last_cpu != Some(cpu)
+        {
+            let _ = tx.unbounded_send(Message::Cpu(cpu));
+            last_cpu = Some(cpu);
         }
 
         if let Some(memory) = read_memory_percent() {
@@ -241,7 +260,9 @@ fn system_worker(tx: UnboundedSender<Message>, intervals: Intervals) {
             next_network = now + Duration::from_millis(intervals.network_ms);
         }
 
-        thread::sleep(Duration::from_millis(intervals.system_ms));
+        if cancel.wait(Duration::from_millis(intervals.system_ms)) {
+            break;
+        }
     }
 }
 
@@ -289,9 +310,7 @@ fn query_iwd(connection: &Connection, interface: &str) -> Option<(String, Option
             .then(|| path.clone())
     })?;
 
-    let station = objects
-        .get(&station_path)?
-        .get("net.connman.iwd.Station")?;
+    let station = objects.get(&station_path)?.get("net.connman.iwd.Station")?;
     let connected_path = station.get("ConnectedNetwork").and_then(zv_object_path)?;
     if connected_path.to_string().is_empty() || connected_path.to_string() == "/" {
         return None;
@@ -315,8 +334,7 @@ fn query_iwd(connection: &Connection, interface: &str) -> Option<(String, Option
         )
         .ok()
         .and_then(|reply| {
-            let diagnostics: HashMap<String, OwnedValue> =
-                reply.body().deserialize().ok()?;
+            let diagnostics: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
             let value = diagnostics.get("Frequency")?.try_clone().ok()?;
             u32::try_from(value).ok()
         });
@@ -343,11 +361,12 @@ fn decode_ssid_from_path(path: &OwnedObjectPath) -> Option<String> {
     for index in (0..hex.len()).step_by(2) {
         bytes.push(u8::from_str_radix(&hex[index..index + 2], 16).ok()?);
     }
-    String::from_utf8(bytes).ok().filter(|value| !value.is_empty())
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|value| !value.is_empty())
 }
 
-fn read_cpu() -> Option<(u64, u64)> {
-    let stat = fs::read_to_string("/proc/stat").ok()?;
+pub fn parse_cpu_stat(stat: &str) -> Option<(u64, u64)> {
     let line = stat.lines().next()?;
     let fields: Vec<u64> = line
         .split_whitespace()
@@ -363,8 +382,17 @@ fn read_cpu() -> Option<(u64, u64)> {
     Some((total, idle))
 }
 
+fn read_cpu() -> Option<(u64, u64)> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    parse_cpu_stat(&stat)
+}
+
 fn read_battery() -> Option<BatteryInfo> {
-    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    read_battery_from(Path::new("/sys/class/power_supply"))
+}
+
+pub fn read_battery_from(root: &Path) -> Option<BatteryInfo> {
+    let entries = fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
         let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
@@ -398,8 +426,7 @@ fn read_battery() -> Option<BatteryInfo> {
     None
 }
 
-fn read_memory_percent() -> Option<u8> {
-    let content = fs::read_to_string("/proc/meminfo").ok()?;
+pub fn parse_memory_percent(content: &str) -> Option<u8> {
     let mut values: HashMap<&str, u64> = HashMap::new();
     for line in content.lines() {
         let mut parts = line.split_whitespace();
@@ -425,7 +452,16 @@ fn read_memory_percent() -> Option<u8> {
         })
         .unwrap_or(0);
     let used = total.saturating_sub(available);
-    Some(((used as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8)
+    Some(
+        ((used as f64 / total as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8,
+    )
+}
+
+fn read_memory_percent() -> Option<u8> {
+    let content = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_memory_percent(&content)
 }
 
 fn read_network(
@@ -505,8 +541,7 @@ fn read_network(
     }
 }
 
-fn default_interface() -> Option<String> {
-    let routes = fs::read_to_string("/proc/net/route").ok()?;
+pub fn parse_default_interface(routes: &str) -> Option<String> {
     let mut best: Option<(u32, String)> = None;
     for line in routes.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -519,15 +554,22 @@ fn default_interface() -> Option<String> {
             continue;
         }
         let metric = fields[6].parse::<u32>().unwrap_or(u32::MAX);
-        if best.as_ref().is_none_or(|(best_metric, _)| metric < *best_metric) {
+        if best
+            .as_ref()
+            .is_none_or(|(best_metric, _)| metric < *best_metric)
+        {
             best = Some((metric, fields[0].to_string()));
         }
     }
     best.map(|(_, interface)| interface)
 }
 
-fn read_wifi_signal(interface: &str) -> Option<u8> {
-    let content = fs::read_to_string("/proc/net/wireless").ok()?;
+fn default_interface() -> Option<String> {
+    let routes = fs::read_to_string("/proc/net/route").ok()?;
+    parse_default_interface(&routes)
+}
+
+pub fn parse_wifi_signal(content: &str, interface: &str) -> Option<u8> {
     for line in content.lines().skip(2) {
         let Some((name, rest)) = line.split_once(':') else {
             continue;
@@ -551,4 +593,85 @@ fn read_wifi_signal(interface: &str) -> Option<u8> {
         return Some(percent as u8);
     }
     None
+}
+
+fn read_wifi_signal(interface: &str) -> Option<u8> {
+    let content = fs::read_to_string("/proc/net/wireless").ok()?;
+    parse_wifi_signal(&content, interface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture(path: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(path)
+    }
+
+    #[test]
+    fn parses_proc_stat_fixture() {
+        let stat = include_str!("../tests/fixtures/proc-stat.txt");
+        assert_eq!(parse_cpu_stat(stat), Some((1010, 860)));
+        assert_eq!(parse_cpu_stat("cpu  1 2 3"), None);
+    }
+
+    #[test]
+    fn parses_meminfo_fixture() {
+        let meminfo = include_str!("../tests/fixtures/meminfo.txt");
+        assert_eq!(parse_memory_percent(meminfo), Some(38));
+        assert_eq!(
+            parse_memory_percent("MemTotal: 10 kB\nMemFree: 4 kB\nBuffers: 2 kB\nCached: 1 kB"),
+            Some(30)
+        );
+        assert_eq!(parse_memory_percent("MemTotal: 0 kB"), Some(0));
+    }
+
+    #[test]
+    fn parses_battery_sysfs_fixture() {
+        let battery = read_battery_from(&fixture("")).expect("fixture battery");
+        assert_eq!(battery.capacity, 73);
+        assert_eq!(battery.status, "Discharging");
+        assert_eq!(battery.power_w, Some(8.5));
+        assert_eq!(battery.label(), "󰂂 73%");
+        assert!(
+            battery
+                .tooltip_lines()
+                .iter()
+                .any(|line| line.contains("8.5 W"))
+        );
+    }
+
+    #[test]
+    fn parses_route_and_wireless_fixtures() {
+        let routes = include_str!("../tests/fixtures/route.txt");
+        assert_eq!(parse_default_interface(routes).as_deref(), Some("wlan0"));
+        let wireless = include_str!("../tests/fixtures/wireless.txt");
+        assert_eq!(parse_wifi_signal(wireless, "wlan0"), Some(74));
+        assert_eq!(parse_wifi_signal(wireless, "eth0"), None);
+    }
+
+    #[test]
+    fn network_tooltip_and_icons() {
+        let wifi = Network::Wifi { signal: 52 };
+        assert_eq!(wifi.icon(), "󰤢");
+        assert_eq!(Network::Ethernet.icon(), "󰀂");
+        let info = NetworkInfo {
+            kind: wifi,
+            interface: Some("wlan0".into()),
+            ssid: Some("home".into()),
+            frequency_mhz: Some(5180),
+            down_bps: 2048,
+            up_bps: 1024,
+        };
+        assert_eq!(
+            info.tooltip_lines(),
+            vec![
+                "home (5.2 GHz)".to_string(),
+                "⇣2.0 KiB/s  ⇡1.0 KiB/s".to_string()
+            ]
+        );
+    }
 }

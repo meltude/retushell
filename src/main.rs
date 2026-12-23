@@ -6,6 +6,7 @@ mod mpris;
 mod system;
 mod tray;
 mod util;
+mod worker;
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
@@ -14,15 +15,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate};
-use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::StreamExt;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::mouse::ScrollDelta;
 use iced::widget::button;
 use iced::widget::container;
 use iced::widget::text::Text;
 use iced::widget::{
-    Space, button as button_widget, column, container as container_widget, image, mouse_area,
-    row, stack, svg, text as text_widget,
+    Space, button as button_widget, column, container as container_widget, image, mouse_area, row,
+    stack, svg, text as text_widget,
 };
 use iced::{
     Alignment, Border, Color, ContentFit, Element, Font, Length, Padding, Pixels, Shadow,
@@ -36,6 +37,7 @@ use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
 
 use config::{Config, ModuleId};
+use worker::Cancel;
 
 fn main() -> iced_layershell::Result {
     let cli = match parse_args() {
@@ -46,6 +48,10 @@ fn main() -> iced_layershell::Result {
             std::process::exit(2);
         }
     };
+    if cli.version {
+        println!("retushell {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
 
     let config = match config::load(cli.config.as_deref()) {
         Ok(config) => config,
@@ -58,6 +64,10 @@ fn main() -> iced_layershell::Result {
         println!("retushell: config is valid");
         std::process::exit(0);
     }
+    if cli.diagnose {
+        print_diagnostics(&config, cli.config.as_deref());
+        std::process::exit(0);
+    }
 
     let output = cli.output.or_else(|| config.output.clone());
     let start_mode = match &output {
@@ -68,7 +78,9 @@ fn main() -> iced_layershell::Result {
     let app_config = config.clone();
     let app_config_path = cli.config.clone();
 
-    let font_family = config.font.family;
+    // iced's font API requires &'static str. Leak once at startup; live config
+    // reloads preserve the running font instead of reparsing/leaking again.
+    let font_family: &'static str = Box::leak(config.font.family.clone().into_boxed_str());
     let font_size = config.font.size;
     let bar_height = config.height;
 
@@ -135,12 +147,16 @@ struct Cli {
     config: Option<PathBuf>,
     output: Option<String>,
     validate_config: bool,
+    version: bool,
+    diagnose: bool,
 }
 
 fn parse_args() -> Result<Option<Cli>, String> {
     let mut config = None;
     let mut output = None;
     let mut validate_config = false;
+    let mut version = false;
+    let mut diagnose = false;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -148,6 +164,12 @@ fn parse_args() -> Result<Option<Cli>, String> {
             "-h" | "--help" => {
                 println!("{}", usage());
                 return Ok(None);
+            }
+            "-V" | "--version" => {
+                version = true;
+            }
+            "--diagnose" => {
+                diagnose = true;
             }
             "--validate-config" => {
                 validate_config = true;
@@ -177,6 +199,8 @@ fn parse_args() -> Result<Option<Cli>, String> {
         config,
         output,
         validate_config,
+        version,
+        diagnose,
     }))
 }
 
@@ -186,10 +210,46 @@ fn usage() -> &'static str {
 Options:
   -c, --config <PATH>   Path to config.toml
       --validate-config  Validate config and exit
+      --diagnose         Print resolved config, environment, and tools, then exit
+  -V, --version         Print version and exit
   -h, --help            Show this help
 
 Without --config, retushell reads $RETUSHELL_CONFIG, then
 $XDG_CONFIG_HOME/retushell/config.toml (~/.config/retushell/config.toml)."
+}
+
+fn print_diagnostics(config: &Config, explicit_config: Option<&std::path::Path>) {
+    println!("retushell {}", env!("CARGO_PKG_VERSION"));
+    if let Some(path) = config::resolve_config_path(explicit_config) {
+        println!("config.path = {}", path.display());
+    } else {
+        println!("config.path = <defaults>");
+    }
+    println!("config.height = {}", config.height);
+    println!("config.output = {:?}", config.output);
+    println!(
+        "config.font = {} @ {}px",
+        config.font.family, config.font.size
+    );
+    println!(
+        "env.WAYLAND_DISPLAY = {:?}",
+        std::env::var_os("WAYLAND_DISPLAY")
+    );
+    println!("env.SWAYSOCK = {:?}", std::env::var_os("SWAYSOCK"));
+    println!(
+        "env.XDG_RUNTIME_DIR = {:?}",
+        std::env::var_os("XDG_RUNTIME_DIR")
+    );
+    println!(
+        "env.DBUS_SESSION_BUS_ADDRESS = {:?}",
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+    );
+    for tool in ["sh", "wpctl", "fc-match", "foot"] {
+        println!("tool.{tool} = {}", util::find_program(tool).display());
+    }
+    println!("modules.left = {:?}", config.modules.left);
+    println!("modules.center = {:?}", config.modules.center);
+    println!("modules.right = {:?}", config.modules.right);
 }
 
 fn load_fonts(config: &Config) -> Vec<Cow<'static, [u8]>> {
@@ -205,15 +265,16 @@ fn load_fonts(config: &Config) -> Vec<Cow<'static, [u8]>> {
         }
     }
 
-    let output = util::command("fc-match")
-        .args(["--format=%{file}", config.font.family])
-        .output();
-    if let Ok(output) = output {
+    let mut command = util::command("fc-match");
+    command.args(["--format=%{file}", config.font.family.as_str()]);
+    if let Ok(output) = util::output_with_timeout(&mut command, Duration::from_secs(2), 8192)
+        && output.success
+    {
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            if let Ok(bytes) = std::fs::read(&path) {
-                return vec![Cow::Owned(bytes)];
-            }
+        if !path.is_empty()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            return vec![Cow::Owned(bytes)];
         }
     }
     Vec::new()
@@ -271,6 +332,11 @@ struct App {
     mpris_players: Vec<mpris::MprisInfo>,
     mpris_selected: Arc<Mutex<Option<String>>>,
     custom_outputs: Vec<String>,
+    custom_generation: usize,
+    custom_cancel: Cancel,
+    clock_cancel: Cancel,
+    system_cancel: Cancel,
+    audio_cancel: Cancel,
     tray: Vec<tray::TrayItem>,
     events: Arc<Mutex<Option<UnboundedReceiver<Message>>>>,
     sender: UnboundedSender<Message>,
@@ -292,7 +358,10 @@ enum Message {
     WindowTitle(Option<String>),
     Mode(String),
     Language(String),
-    Clock { main: String, alt: String },
+    Clock {
+        main: String,
+        alt: String,
+    },
     Cpu(u8),
     Memory(u8),
     Network(system::NetworkInfo),
@@ -303,7 +372,7 @@ enum Message {
         current: Option<mpris::MprisInfo>,
         players: Vec<mpris::MprisInfo>,
     },
-    Custom(usize, String),
+    Custom(usize, usize, String),
     Tray(Vec<tray::TrayItem>),
     WorkspaceClicked(String),
     ClockToggle,
@@ -336,12 +405,7 @@ enum Message {
     ConfigReloaded(Result<Config, String>),
     EscapePressed(iced::window::Id),
     WindowUnfocused(iced::window::Id),
-    TrayMenuLoaded(
-        String,
-        String,
-        f32,
-        Result<Vec<tray::MenuItem>, String>,
-    ),
+    TrayMenuLoaded(String, String, f32, Result<Vec<tray::MenuItem>, String>),
     TrayMenuActivate(i32),
     TrayMenuBack,
     TrayMenuClose,
@@ -352,11 +416,27 @@ impl App {
         let (tx, rx) = unbounded();
         let mpris_selected = Arc::new(Mutex::new(None));
         compositor_integration::spawn_worker(tx.clone());
-        system::spawn_workers(tx.clone(), config.clock.clone(), config.intervals);
-        audio::spawn_worker(tx.clone(), config.intervals);
+        let clock_cancel = Cancel::new();
+        let _ = system::spawn_clock_worker(
+            tx.clone(),
+            config.clock.clone(),
+            config.intervals.clock_ms,
+            clock_cancel.clone(),
+        );
+        let system_cancel = Cancel::new();
+        let _ = system::spawn_system_worker(tx.clone(), config.intervals, system_cancel.clone());
+        let audio_cancel = Cancel::new();
+        let _ = audio::spawn_worker(tx.clone(), config.intervals, audio_cancel.clone());
         mpris::spawn_worker(tx.clone(), mpris_selected.clone());
         tray::spawn_worker(tx.clone());
-        custom::spawn_workers(tx.clone(), &config.custom);
+        let custom_cancel = Cancel::new();
+        let custom_generation = 0usize;
+        let _ = custom::spawn_workers(
+            tx.clone(),
+            &config.custom,
+            custom_generation,
+            custom_cancel.clone(),
+        );
         if let Some(path) = config::resolve_config_path(explicit_config.as_deref()) {
             spawn_config_watcher(tx.clone(), explicit_config.clone(), path);
         }
@@ -389,6 +469,11 @@ impl App {
             mpris_players: Vec::new(),
             mpris_selected,
             custom_outputs: vec![String::new(); custom_count],
+            custom_generation,
+            custom_cancel,
+            clock_cancel,
+            system_cancel,
+            audio_cancel,
             tray: Vec::new(),
             events: Arc::new(Mutex::new(Some(rx))),
             sender,
@@ -456,7 +541,10 @@ impl App {
                 self.mpris_players = players;
                 self.render_toggle = !self.render_toggle;
             }
-            Message::Custom(index, text) => {
+            Message::Custom(generation, index, text) => {
+                if generation != self.custom_generation {
+                    return Task::none();
+                }
                 if let Some(slot) = self.custom_outputs.get_mut(index) {
                     *slot = text;
                 }
@@ -589,9 +677,7 @@ impl App {
             Message::WindowResized(id, width) => {
                 if self.main_window == Some(id) && width > 0.0 {
                     self.main_width = width;
-                } else if self.main_window.is_none()
-                    && !self.is_auxiliary_window(id)
-                    && width > 0.0
+                } else if self.main_window.is_none() && !self.is_auxiliary_window(id) && width > 0.0
                 {
                     self.main_window = Some(id);
                     self.main_width = width;
@@ -612,15 +698,16 @@ impl App {
                 }
             }
             Message::WindowUnfocused(id) => {
-                if self.tray_menu.as_ref().map(|menu| menu.id) == Some(id) {
-                    if let Some(task) = self.close_tray_menu() {
-                        return task;
-                    }
+                if self.tray_menu.as_ref().map(|menu| menu.id) == Some(id)
+                    && let Some(task) = self.close_tray_menu()
+                {
+                    return task;
                 }
-                if self.config.mpris.close_on_unfocused && self.mpris_popup == Some(id) {
-                    if let Some(task) = self.close_mpris_popup() {
-                        return task;
-                    }
+                if self.config.mpris.close_on_unfocused
+                    && self.mpris_popup == Some(id)
+                    && let Some(task) = self.close_mpris_popup()
+                {
+                    return task;
                 }
             }
             Message::TooltipEnter(kind) => {
@@ -664,10 +751,10 @@ impl App {
                 }
             }
             Message::MprisToggle => {
-                if self.mpris_popup.is_some() {
-                    if let Some(task) = self.close_mpris_popup() {
-                        return task;
-                    }
+                if self.mpris_popup.is_some()
+                    && let Some(task) = self.close_mpris_popup()
+                {
+                    return task;
                 }
                 return self.show_mpris_popup();
             }
@@ -678,14 +765,15 @@ impl App {
             }
             Message::MprisControl(bus_name, action) => {
                 self.render_toggle = !self.render_toggle;
-                if let Some(info) = self.mpris.as_mut() {
-                    if info.bus_name == bus_name && action == mpris::MprisAction::PlayPause {
-                        info.status = if info.status == "Playing" {
-                            "Paused".to_string()
-                        } else {
-                            "Playing".to_string()
-                        };
-                    }
+                if let Some(info) = self.mpris.as_mut()
+                    && info.bus_name == bus_name
+                    && action == mpris::MprisAction::PlayPause
+                {
+                    info.status = if info.status == "Playing" {
+                        "Paused".to_string()
+                    } else {
+                        "Playing".to_string()
+                    };
                 }
                 std::thread::spawn(move || mpris::control(bus_name, action));
             }
@@ -717,8 +805,7 @@ impl App {
                 if !info.can_control || length <= 0 {
                     return Task::none();
                 }
-                let position_us =
-                    (fraction.clamp(0.0, 1.0) as f64 * length as f64).round() as i64;
+                let position_us = (fraction.clamp(0.0, 1.0) as f64 * length as f64).round() as i64;
                 if let Some(info) = self.mpris.as_mut() {
                     info.position_us = position_us;
                 }
@@ -755,50 +842,77 @@ impl App {
                 std::thread::spawn(move || mpris::set_loop_status(bus_name, next));
             }
             Message::ConfigReloaded(result) => match result {
-                Ok(config) => {
-                    let restart = config.height != self.config.height
-                        || config.output != self.config.output
-                        || config.font.family != self.config.font.family
-                        || config.font.size != self.config.font.size
-                        || config.font.path != self.config.font.path
-                        || config.intervals.clock_ms != self.config.intervals.clock_ms
-                        || config.intervals.system_ms != self.config.intervals.system_ms
-                        || config.intervals.network_ms != self.config.intervals.network_ms
-                        || config.intervals.audio_ms != self.config.intervals.audio_ms
-                        || config.intervals.audio_description_ms
-                            != self.config.intervals.audio_description_ms
-                        || config.custom.len() != self.config.custom.len()
-                        || config.custom.iter().zip(&self.config.custom).any(|(a, b)| {
-                            a.name != b.name
-                                || a.command != b.command
-                                || a.interval_ms != b.interval_ms
-                                || a.click_command != b.click_command
-                        });
-                    if restart {
+                Ok(mut config) => {
+                    let changes = self.config.reload_changes(&config);
+                    if changes.startup_only {
+                        config.preserve_startup_fields(&self.config);
                         eprintln!(
-                            "retushell: some config changes (output, font, height, intervals, custom workers) require restarting retushell"
+                            "retushell: output, height, and font changes require restarting retushell; keeping the running values"
                         );
                     }
+                    if changes.clock_worker {
+                        self.clock_cancel.cancel();
+                        self.clock_cancel = Cancel::new();
+                        let _ = system::spawn_clock_worker(
+                            self.sender.clone(),
+                            config.clock.clone(),
+                            config.intervals.clock_ms,
+                            self.clock_cancel.clone(),
+                        );
+                    }
+                    if changes.system_worker {
+                        self.system_cancel.cancel();
+                        self.system_cancel = Cancel::new();
+                        let _ = system::spawn_system_worker(
+                            self.sender.clone(),
+                            config.intervals,
+                            self.system_cancel.clone(),
+                        );
+                    }
+                    if changes.audio_worker {
+                        self.audio_cancel.cancel();
+                        self.audio_cancel = Cancel::new();
+                        let _ = audio::spawn_worker(
+                            self.sender.clone(),
+                            config.intervals,
+                            self.audio_cancel.clone(),
+                        );
+                    }
+                    if changes.custom_workers {
+                        self.custom_cancel.cancel();
+                        self.custom_cancel = Cancel::new();
+                        self.custom_generation = self.custom_generation.wrapping_add(1);
+                        let _ = custom::spawn_workers(
+                            self.sender.clone(),
+                            &config.custom,
+                            self.custom_generation,
+                            self.custom_cancel.clone(),
+                        );
+                        self.custom_outputs = vec![String::new(); config.custom.len()];
+                    }
+                    let restart_hint = changes.worker_restart_required();
                     self.config = config;
-                    let custom_count = self.config.custom.len();
-                    self.custom_outputs.resize(custom_count, String::new());
                     self.render_toggle = !self.render_toggle;
-                    eprintln!("retushell: config reloaded");
+                    if restart_hint {
+                        eprintln!("retushell: config reloaded (restarted changed workers)");
+                    } else {
+                        eprintln!("retushell: config reloaded");
+                    }
                 }
                 Err(error) => {
                     eprintln!("retushell: config reload failed: {error}");
                 }
             },
             Message::EscapePressed(window) => {
-                if self.mpris_popup == Some(window) {
-                    if let Some(task) = self.close_mpris_popup() {
-                        return task;
-                    }
+                if self.mpris_popup == Some(window)
+                    && let Some(task) = self.close_mpris_popup()
+                {
+                    return task;
                 }
-                if self.tray_menu.as_ref().map(|menu| menu.id) == Some(window) {
-                    if let Some(task) = self.close_tray_menu() {
-                        return task;
-                    }
+                if self.tray_menu.as_ref().map(|menu| menu.id) == Some(window)
+                    && let Some(task) = self.close_tray_menu()
+                {
+                    return task;
                 }
             }
             Message::TrayMenuLoaded(service, menu_path, anchor_x, result) => {
@@ -848,13 +962,13 @@ impl App {
                 }
             }
             Message::TrayMenuBack => {
-                if let Some(menu) = self.tray_menu.as_mut() {
-                    if menu.levels.len() > 1 {
-                        self.render_toggle = !self.render_toggle;
-                        menu.levels.pop();
-                        let menu_id = menu.id;
-                        return self.update_tray_menu_geometry(menu_id);
-                    }
+                if let Some(menu) = self.tray_menu.as_mut()
+                    && menu.levels.len() > 1
+                {
+                    self.render_toggle = !self.render_toggle;
+                    menu.levels.pop();
+                    let menu_id = menu.id;
+                    return self.update_tray_menu_geometry(menu_id);
                 }
             }
             Message::TrayMenuClose => {
@@ -1017,9 +1131,7 @@ impl App {
                 } else {
                     let icon_size = self.config.tray.icon_size as f32;
                     let spacing = self.config.tray.spacing as f32;
-                    count as f32 * icon_size
-                        + (count.saturating_sub(1)) as f32 * spacing
-                        + padding
+                    count as f32 * icon_size + (count.saturating_sub(1)) as f32 * spacing + padding
                 }
             }
             ModuleId::Network => self.text_width(self.network.kind.icon()) + padding,
@@ -1046,7 +1158,10 @@ impl App {
             let Some(index) = region.iter().position(|module| *module == target) else {
                 continue;
             };
-            let widths: Vec<f32> = region.iter().map(|module| self.module_width(*module)).collect();
+            let widths: Vec<f32> = region
+                .iter()
+                .map(|module| self.module_width(*module))
+                .collect();
             let total: f32 = widths.iter().sum();
             let start = match kind {
                 0 => 0.0,
@@ -1253,21 +1368,22 @@ impl App {
                     + 2 * style.tooltip_padding_x
                     + 2 * style.border_width
                     + 4)
-                    .min(style.tooltip_max_width)
-                    .max(44);
+                .min(style.tooltip_max_width)
+                .max(44);
                 let line_height = (self.config.font.size * 1.46).ceil() as u32;
-                let height =
-                    lines.len() as u32 * line_height + 2 * style.tooltip_padding_y + 2 * style.border_width;
+                let height = lines.len() as u32 * line_height
+                    + 2 * style.tooltip_padding_y
+                    + 2 * style.border_width;
                 (width, height)
             }
         }
     }
 
     fn show_tooltip(&mut self, kind: TooltipKind) -> Task<Message> {
-        if let Some(tooltip) = self.tooltip {
-            if tooltip.kind == kind {
-                return Task::none();
-            }
+        if let Some(tooltip) = self.tooltip
+            && tooltip.kind == kind
+        {
+            return Task::none();
         }
 
         let mut tasks = Vec::new();
@@ -1277,14 +1393,9 @@ impl App {
 
         let (width, height) = self.tooltip_size(kind);
         let screen_width = self.main_width.max(width as f32 + 8.0);
-        let cursor_x = self
-            .cursor
-            .map(|(x, _)| x)
-            .unwrap_or(screen_width / 2.0);
+        let cursor_x = self.cursor.map(|(x, _)| x).unwrap_or(screen_width / 2.0);
         let max_left = (screen_width - width as f32 - 4.0).max(4.0);
-        let left = (cursor_x - width as f32 / 2.0)
-            .round()
-            .clamp(4.0, max_left) as i32;
+        let left = (cursor_x - width as f32 / 2.0).round().clamp(4.0, max_left) as i32;
         // Sway places overlay layer surfaces below the top layer's exclusive
         // zone (the configured bar height), so a 4px margin lands 4px below it.
         let top = 4i32;
@@ -1328,9 +1439,7 @@ impl App {
             .or_else(|| self.cursor.map(|(x, _)| x))
             .unwrap_or(screen_width / 2.0);
         let max_left = (screen_width - width as f32 - 4.0).max(4.0);
-        let left = (anchor_x - width as f32 / 2.0)
-            .round()
-            .clamp(4.0, max_left) as i32;
+        let left = (anchor_x - width as f32 / 2.0).round().clamp(4.0, max_left) as i32;
         // Sway places overlay layer surfaces below the top layer's exclusive
         // zone (the configured bar height), so a 4px margin lands 4px below it.
         let top = 4i32;
@@ -1417,18 +1526,18 @@ impl App {
     }
 
     fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
-        if let Some(menu) = &self.tray_menu {
-            if menu.id == id {
-                return self.view_tray_menu();
-            }
+        if let Some(menu) = &self.tray_menu
+            && menu.id == id
+        {
+            return self.view_tray_menu();
         }
         if self.mpris_popup == Some(id) {
             return self.view_mpris_popup();
         }
-        if let Some(tooltip) = self.tooltip {
-            if tooltip.id == id {
-                return self.view_tooltip(tooltip.kind);
-            }
+        if let Some(tooltip) = self.tooltip
+            && tooltip.id == id
+        {
+            return self.view_tooltip(tooltip.kind);
         }
         // Never render the bar UI inside an auxiliary window that is closing;
         // its leftover layout could otherwise expose bar MouseAreas/tooltips.
@@ -1494,8 +1603,10 @@ impl App {
     }
 
     fn view_region(&self, modules: &[ModuleId]) -> Element<'_, Message> {
-        let items: Vec<Element<'_, Message>> =
-            modules.iter().filter_map(|module| self.view_module(*module)).collect();
+        let items: Vec<Element<'_, Message>> = modules
+            .iter()
+            .filter_map(|module| self.view_module(*module))
+            .collect();
         row(items)
             .height(Length::Fill)
             .align_y(Alignment::Center)
@@ -1694,14 +1805,16 @@ impl App {
                         }),
                         ..container::Style::default()
                     });
-                let label_color = if urgent { urgent_foreground } else { foreground };
-                let label = container_widget(
-                    self.label_color(workspace.name.clone(), label_color),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill);
+                let label_color = if urgent {
+                    urgent_foreground
+                } else {
+                    foreground
+                };
+                let label = container_widget(self.label_color(workspace.name.clone(), label_color))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill);
                 let button = button_widget(
                     container_widget(column![label, underline])
                         .width(Length::Fill)
@@ -1784,11 +1897,13 @@ impl App {
         if tray_items.is_empty() {
             return None;
         }
-        Some(self.module(
-            row(tray_items)
-                .spacing(self.config.tray.spacing)
-                .align_y(Alignment::Center),
-        ))
+        Some(
+            self.module(
+                row(tray_items)
+                    .spacing(self.config.tray.spacing)
+                    .align_y(Alignment::Center),
+            ),
+        )
     }
 
     fn control_button(
@@ -1830,7 +1945,6 @@ impl App {
                     color: if enabled { border } else { dim },
                     width: style.border_width as f32,
                     radius: Radius::new(style.corner_radius as f32),
-                    ..Border::default()
                 },
                 shadow: Shadow::default(),
                 snap: true,
@@ -1854,8 +1968,8 @@ impl App {
             ((inner_width / (size * 0.615).max(6.0)).floor() as usize).max(6)
         };
 
-        let close = mouse_area(self.label_color("󰅖".to_string(), border))
-            .on_press(Message::MprisClose);
+        let close =
+            mouse_area(self.label_color("󰅖".to_string(), border)).on_press(Message::MprisClose);
 
         let content: Element<'_, Message> = match &self.mpris {
             None => column![
@@ -1935,20 +2049,21 @@ impl App {
                             background: Some(segment_color.into()),
                             ..container::Style::default()
                         });
-                    let segment: Element<'_, Message> =
-                        if info.can_control && length_us.is_some() {
-                            let fraction = (index as f32 + 0.5) / segments as f32;
-                            mouse_area(segment)
-                                .on_press(Message::MprisSeek(fraction))
-                                .into()
-                        } else {
-                            segment.into()
-                        };
+                    let segment: Element<'_, Message> = if info.can_control && length_us.is_some() {
+                        let fraction = (index as f32 + 0.5) / segments as f32;
+                        mouse_area(segment)
+                            .on_press(Message::MprisSeek(fraction))
+                            .into()
+                    } else {
+                        segment.into()
+                    };
                     progress_bar = progress_bar.push(segment);
                 }
 
                 let time_text = match length_us {
-                    Some(length) => format!("{} / {}", format_time(position_us), format_time(length)),
+                    Some(length) => {
+                        format!("{} / {}", format_time(position_us), format_time(length))
+                    }
                     None => format_time(position_us),
                 };
                 let state_text = if info.status == "Stopped" {
@@ -2030,16 +2145,14 @@ impl App {
                         &info.player,
                         max_chars(font_size).saturating_sub(12).max(6),
                     );
-                    format!(
-                        "{} {} · {player}",
-                        info.status_icon(),
-                        info.status_label()
-                    )
+                    format!("{} {} · {player}", info.status_icon(), info.status_label())
                 } else {
                     format!("{} {}", info.status_icon(), info.status_label())
                 };
                 let mut track_info = column![
-                    text_widget(title_text).size(font_size + 2.0).color(title_color),
+                    text_widget(title_text)
+                        .size(font_size + 2.0)
+                        .color(title_color),
                     self.label_color(artist_text, foreground),
                 ];
                 if mpris_config.show_album {
@@ -2107,7 +2220,6 @@ impl App {
                                 color: border,
                                 width: style.border_width as f32,
                                 radius: Radius::new(style.corner_radius as f32),
-                                ..Border::default()
                             },
                             shadow: Shadow::default(),
                             snap: true,
@@ -2129,13 +2241,11 @@ impl App {
                         .push(time_row);
                 }
                 if mpris_config.show_controls {
-                    content = content
-                        .push(Space::new().height(Length::Fixed(10.0)))
-                        .push(
-                            container_widget(controls)
-                                .width(Length::Fill)
-                                .center_x(Length::Fill),
-                        );
+                    content = content.push(Space::new().height(Length::Fixed(10.0))).push(
+                        container_widget(controls)
+                            .width(Length::Fill)
+                            .center_x(Length::Fill),
+                    );
                 }
                 content.into()
             }
@@ -2157,7 +2267,6 @@ impl App {
                     color: border,
                     width: style.border_width as f32,
                     radius: Radius::new(style.corner_radius as f32),
-                    ..Border::default()
                 },
                 ..container::Style::default()
             })
@@ -2330,7 +2439,6 @@ impl App {
                     color: border,
                     width: style.border_width as f32,
                     radius: Radius::new(style.corner_radius as f32),
-                    ..Border::default()
                 },
                 ..container::Style::default()
             })
@@ -2371,7 +2479,6 @@ impl App {
                     color: border,
                     width: style.border_width as f32,
                     radius: Radius::new(style.corner_radius as f32),
-                    ..Border::default()
                 },
                 ..container::Style::default()
             })
@@ -2382,15 +2489,6 @@ impl App {
         let today = Local::now().date_naive();
         let year = today.year();
         let month = today.month();
-        let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid month start");
-        let next_first = if month == 12 {
-            NaiveDate::from_ymd_opt(year + 1, 1, 1)
-        } else {
-            NaiveDate::from_ymd_opt(year, month + 1, 1)
-        }
-        .expect("valid next month");
-        let days_in_month = (next_first - first).num_days() as u32;
-        let offset = first.weekday().num_days_from_monday() as usize;
 
         let font_size = self.config.font.size;
         let cell_width = (font_size * 2.0).max(26.0);
@@ -2401,7 +2499,9 @@ impl App {
         let header = text_widget(format!("{} {}", year, month_name(month)))
             .size((font_size + 3.0).max(14.0))
             .color(light);
-        let header = container_widget(header).width(Length::Fill).center_x(Length::Fill);
+        let header = container_widget(header)
+            .width(Length::Fill)
+            .center_x(Length::Fill);
 
         let weekday_names = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
         let mut weekdays = row![];
@@ -2413,13 +2513,7 @@ impl App {
             );
         }
 
-        let mut cells: Vec<Option<u32>> = vec![None; offset];
-        for day in 1..=days_in_month {
-            cells.push(Some(day));
-        }
-        while cells.len() % 7 != 0 {
-            cells.push(None);
-        }
+        let cells = calendar_cells(year, month);
 
         let mut weeks = column![].spacing(2);
         for chunk in cells.chunks(7) {
@@ -2427,9 +2521,15 @@ impl App {
             for cell in chunk {
                 let element: Element<'_, Message> = match cell {
                     Some(day) => {
-                        let color = if *day == today.day() { light } else { foreground };
+                        let color = if *day == today.day() {
+                            light
+                        } else {
+                            foreground
+                        };
                         container_widget(
-                            text_widget(format!("{day:>2}")).size(font_size).color(color),
+                            text_widget(format!("{day:>2}"))
+                                .size(font_size)
+                                .color(color),
                         )
                         .width(Length::Fixed(cell_width))
                         .center_x(Length::Fixed(cell_width))
@@ -2453,9 +2553,18 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.clock_cancel.cancel();
+        self.system_cancel.cancel();
+        self.audio_cancel.cancel();
+        self.custom_cancel.cancel();
+    }
+}
+
 fn spawn_shell(command: String) {
     std::thread::spawn(move || {
-        if let Err(error) = util::command("sh").args(["-c", command.as_str()]).spawn() {
+        if let Err(error) = util::spawn_detached_sh(&command) {
             eprintln!("retushell: failed to launch `{command}`: {error}");
         }
     });
@@ -2532,6 +2641,26 @@ fn wrap_line(line: &str, max_chars: usize, out: &mut Vec<String>) {
     if !current.is_empty() {
         out.push(current);
     }
+}
+
+fn calendar_cells(year: i32, month: u32) -> Vec<Option<u32>> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid month start");
+    let next_first = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .expect("valid next month");
+    let days_in_month = (next_first - first).num_days() as u32;
+    let offset = first.weekday().num_days_from_monday() as usize;
+    let mut cells: Vec<Option<u32>> = vec![None; offset];
+    for day in 1..=days_in_month {
+        cells.push(Some(day));
+    }
+    while !cells.len().is_multiple_of(7) {
+        cells.push(None);
+    }
+    cells
 }
 
 fn art_url_to_path(url: &str) -> Option<PathBuf> {
@@ -2658,4 +2787,65 @@ fn subscription_stream(input: &SubInput) -> futures::stream::BoxStream<'static, 
         },
     )
     .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_words_and_long_tokens_from_fixture() {
+        let fixture = include_str!("../tests/fixtures/wrap-fixture.txt");
+        let mut wrapped = Vec::new();
+        for line in fixture.lines() {
+            wrap_line(line, 10, &mut wrapped);
+        }
+        assert_eq!(
+            wrapped,
+            vec![
+                "alpha beta".to_string(),
+                "gamma".to_string(),
+                "delta".to_string(),
+                "supercalif".to_string(),
+                "ragilistic".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn calendar_grid_matches_fixture() {
+        let cells = calendar_cells(2024, 2);
+        let rendered = cells
+            .chunks(7)
+            .map(|week| {
+                week.iter()
+                    .map(|cell| cell.map_or("None".to_string(), |day| day.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expected = include_str!("../tests/fixtures/calendar-2024-02.txt")
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn art_url_decodes_local_paths_and_rejects_remote_urls() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/art image.png");
+        assert!(path.is_file());
+        let url = format!("file://{}", path.to_string_lossy().replace(' ', "%20"));
+        assert_eq!(art_url_to_path(&url), Some(path));
+        assert_eq!(art_url_to_path("https://example.com/art.png"), None);
+        assert_eq!(art_url_to_path("file:///definitely/not/here.png"), None);
+    }
+
+    #[test]
+    fn formats_track_time() {
+        assert_eq!(format_time(65_000_000), "1:05");
+        assert_eq!(format_time(3_661_000_000), "1:01:01");
+        assert_eq!(format_time(-10), "0:00");
+    }
 }

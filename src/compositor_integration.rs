@@ -51,9 +51,8 @@ struct Ipc {
 
 impl Ipc {
     fn connect() -> io::Result<Self> {
-        let path = sway_socket().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "SWAYSOCK is not set")
-        })?;
+        let path = sway_socket()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SWAYSOCK is not set"))?;
         let stream = UnixStream::connect(path)?;
         Ok(Self { stream })
     }
@@ -88,7 +87,15 @@ impl Ipc {
         self.write_message(ty, payload.as_bytes())?;
         loop {
             let (reply_ty, body) = self.read_message()?;
-            if reply_ty & 0x8000_0000 != 0 || reply_ty != ty {
+            if reply_ty & 0x8000_0000 != 0 {
+                // Subscription events have their own connection; receiving one
+                // here means the connection state is out of sync.
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "received sway event on request connection",
+                ));
+            }
+            if reply_ty != ty {
                 continue;
             }
             return serde_json::from_slice(&body)
@@ -118,7 +125,9 @@ fn sway_socket() -> Option<PathBuf> {
             };
             name.starts_with("sway-ipc.")
                 && name.ends_with(".sock")
-                && uid.as_deref().is_none_or(|uid| name.contains(&format!(".{uid}.")))
+                && uid
+                    .as_deref()
+                    .is_none_or(|uid| name.contains(&format!(".{uid}.")))
         })
         .collect();
     candidates.sort();
@@ -155,26 +164,30 @@ pub fn spawn_worker(tx: UnboundedSender<Message>) {
 }
 
 fn run_worker(tx: &UnboundedSender<Message>) -> io::Result<()> {
-    let mut ipc = Ipc::connect()?;
+    // Keep requests and the subscription stream on separate connections.
+    // Mixing them on one socket used to discard events that arrived while a
+    // request was waiting for its reply.
+    let mut requests = Ipc::connect()?;
+    let mut events = Ipc::connect()?;
 
-    let workspaces = ipc.request(GET_WORKSPACES, "")?;
+    let workspaces = requests.request(GET_WORKSPACES, "")?;
     let _ = tx.unbounded_send(Message::Workspaces(parse_workspaces(&workspaces)));
 
-    let tree = ipc.request(GET_TREE, "")?;
+    let tree = requests.request(GET_TREE, "")?;
     let _ = tx.unbounded_send(Message::WindowTitle(focused_window_title(&tree)));
 
-    if let Ok(mode) = ipc.request(GET_BINDING_STATE, "") {
+    if let Ok(mode) = requests.request(GET_BINDING_STATE, "") {
         let _ = tx.unbounded_send(Message::Mode(parse_mode(&mode)));
     }
 
-    if let Ok(inputs) = ipc.request(GET_INPUTS, "") {
+    if let Ok(inputs) = requests.request(GET_INPUTS, "") {
         let _ = tx.unbounded_send(Message::Language(parse_language(&inputs)));
     }
 
-    let _ = ipc.request(SUBSCRIBE, r#"["workspace","window","mode","input"]"#)?;
+    let _ = events.request(SUBSCRIBE, r#"["workspace","window","mode","input"]"#)?;
 
     loop {
-        let (ty, body) = ipc.read_message()?;
+        let (ty, body) = events.read_message()?;
         let payload: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(_) => continue,
@@ -182,15 +195,15 @@ fn run_worker(tx: &UnboundedSender<Message>) -> io::Result<()> {
 
         match ty {
             EVENT_WORKSPACE => {
-                if let Ok(workspaces) = ipc.request(GET_WORKSPACES, "") {
+                if let Ok(workspaces) = requests.request(GET_WORKSPACES, "") {
                     let _ = tx.unbounded_send(Message::Workspaces(parse_workspaces(&workspaces)));
                 }
-                if let Ok(tree) = ipc.request(GET_TREE, "") {
+                if let Ok(tree) = requests.request(GET_TREE, "") {
                     let _ = tx.unbounded_send(Message::WindowTitle(focused_window_title(&tree)));
                 }
             }
             EVENT_WINDOW => {
-                if let Ok(tree) = ipc.request(GET_TREE, "") {
+                if let Ok(tree) = requests.request(GET_TREE, "") {
                     let _ = tx.unbounded_send(Message::WindowTitle(focused_window_title(&tree)));
                 }
             }
@@ -219,7 +232,7 @@ fn run_worker(tx: &UnboundedSender<Message>) -> io::Result<()> {
                     continue;
                 }
                 if change == "added" || change == "xkb_keymap" {
-                    if let Ok(inputs) = ipc.request(GET_INPUTS, "") {
+                    if let Ok(inputs) = requests.request(GET_INPUTS, "") {
                         let _ = tx.unbounded_send(Message::Language(parse_language(&inputs)));
                     }
                 } else if let Some(name) = input
@@ -250,13 +263,11 @@ fn parse_workspaces(value: &Value) -> Vec<Workspace> {
 
     // GET_WORKSPACES is already in sway order, but keep it deterministic in case a
     // compositor variant returns it unsorted.
-    if workspaces.iter().any(|workspace| workspace.name.parse::<i32>().is_ok()) {
-        workspaces.sort_by_key(|workspace| {
-            workspace
-                .name
-                .parse::<i32>()
-                .map_or(i32::MAX, |number| number)
-        });
+    if workspaces
+        .iter()
+        .any(|workspace| workspace.name.parse::<i32>().is_ok())
+    {
+        workspaces.sort_by_key(|workspace| workspace.name.parse::<i32>().unwrap_or(i32::MAX));
     }
     workspaces
 }
@@ -275,12 +286,12 @@ fn focused_window_title(tree: &Value) -> Option<String> {
 
         let focused = node.get("focused").and_then(Value::as_bool) == Some(true);
         let ty = node.get("type").and_then(Value::as_str).unwrap_or_default();
-        if focused && ty == "con" {
-            if let Some(name) = node.get("name").and_then(Value::as_str) {
-                if !name.is_empty() {
-                    return Some(name.to_string());
-                }
-            }
+        if focused
+            && ty == "con"
+            && let Some(name) = node.get("name").and_then(Value::as_str)
+            && !name.is_empty()
+        {
+            return Some(name.to_string());
         }
         None
     }
@@ -312,14 +323,11 @@ fn parse_language(inputs: &Value) -> String {
                 .get("xkb_layout_names")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
-            if layouts >= best_layouts {
-                if let Some(name) = input
-                    .get("xkb_active_layout_name")
-                    .and_then(Value::as_str)
-                {
-                    best_layouts = layouts;
-                    best_name = name;
-                }
+            if layouts >= best_layouts
+                && let Some(name) = input.get("xkb_active_layout_name").and_then(Value::as_str)
+            {
+                best_layouts = layouts;
+                best_name = name;
             }
         }
     }
@@ -370,7 +378,11 @@ pub fn short_layout(name: &str) -> String {
         _ => {
             // Prefer an explicit country code in parentheses, e.g. "English (US)".
             if let Some(start) = name.rfind('(') {
-                let inside = name[start + 1..].split(')').next().unwrap_or_default().trim();
+                let inside = name[start + 1..]
+                    .split(')')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
                 if inside.len() >= 2 && inside.chars().take(2).all(|c| c.is_ascii_alphabetic()) {
                     return inside[..2].to_ascii_lowercase();
                 }
@@ -385,4 +397,58 @@ pub fn short_layout(name: &str) -> String {
         }
     };
     short.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(path: &str) -> &'static str {
+        match path {
+            "sway-workspaces.json" => include_str!("../tests/fixtures/sway-workspaces.json"),
+            "sway-tree.json" => include_str!("../tests/fixtures/sway-tree.json"),
+            "sway-binding-state.json" => {
+                include_str!("../tests/fixtures/sway-binding-state.json")
+            }
+            "sway-inputs.json" => include_str!("../tests/fixtures/sway-inputs.json"),
+            _ => panic!("unknown fixture"),
+        }
+    }
+
+    #[test]
+    fn parses_sway_workspace_fixture() {
+        let value: Value = serde_json::from_str(fixture("sway-workspaces.json")).unwrap();
+        let workspaces = parse_workspaces(&value);
+        assert_eq!(
+            workspaces
+                .iter()
+                .map(|workspace| workspace.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "2", "3:web"]
+        );
+        assert!(workspaces.iter().any(|workspace| workspace.focused));
+        assert!(workspaces.iter().any(|workspace| workspace.urgent));
+    }
+
+    #[test]
+    fn parses_sway_mode_and_input_fixtures() {
+        let mode: Value = serde_json::from_str(fixture("sway-binding-state.json")).unwrap();
+        assert_eq!(parse_mode(&mode), "resize");
+        assert_eq!(parse_mode(&serde_json::json!({"name": "default"})), "");
+
+        let inputs: Value = serde_json::from_str(fixture("sway-inputs.json")).unwrap();
+        assert_eq!(parse_language(&inputs), "us");
+        assert_eq!(short_layout("Russian"), "ru");
+        assert_eq!(short_layout("English (UK)"), "gb");
+        assert_eq!(short_layout("??"), "");
+    }
+
+    #[test]
+    fn parses_sway_window_tree_fixture() {
+        let tree: Value = serde_json::from_str(fixture("sway-tree.json")).unwrap();
+        assert_eq!(
+            focused_window_title(&tree).as_deref(),
+            Some("Focused Window")
+        );
+    }
 }

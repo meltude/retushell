@@ -293,9 +293,7 @@ fn poll(
 
         let can_control = proxy.get_property::<bool>("CanControl").unwrap_or(true);
         let can_go_next = proxy.get_property::<bool>("CanGoNext").unwrap_or(false);
-        let can_go_previous = proxy
-            .get_property::<bool>("CanGoPrevious")
-            .unwrap_or(false);
+        let can_go_previous = proxy.get_property::<bool>("CanGoPrevious").unwrap_or(false);
         let shuffle = proxy.get_property::<bool>("Shuffle").ok();
         let loop_status = proxy.get_property::<String>("LoopStatus").ok();
 
@@ -371,9 +369,11 @@ fn owned_to_string_list(value: &OwnedValue) -> Option<Vec<String>> {
 
 fn owned_to_i64(value: &OwnedValue) -> Option<i64> {
     let value = value.try_clone().ok()?;
-    i64::try_from(value.try_clone().ok()?)
-        .ok()
-        .or_else(|| u64::try_from(value).ok().and_then(|number| i64::try_from(number).ok()))
+    i64::try_from(value.try_clone().ok()?).ok().or_else(|| {
+        u64::try_from(value)
+            .ok()
+            .and_then(|number| i64::try_from(number).ok())
+    })
 }
 
 fn owned_to_track_id(value: &OwnedValue) -> Option<String> {

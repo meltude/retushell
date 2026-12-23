@@ -77,9 +77,7 @@ impl IconSource {
             IconSource::ImagePath(path) => {
                 TrayIcon::Image(iced::widget::image::Handle::from_path(path))
             }
-            IconSource::SvgPath(path) => {
-                TrayIcon::Svg(iced::widget::svg::Handle::from_path(path))
-            }
+            IconSource::SvgPath(path) => TrayIcon::Svg(iced::widget::svg::Handle::from_path(path)),
         }
     }
 }
@@ -99,28 +97,21 @@ struct Watcher {
 
 #[interface(name = "org.kde.StatusNotifierWatcher")]
 impl Watcher {
-    fn register_status_notifier_item(
-        &mut self,
-        service: &str,
-        #[zbus(header)] header: Header<'_>,
-    ) {
+    fn register_status_notifier_item(&mut self, service: &str, #[zbus(header)] header: Header<'_>) {
         let sender = header.sender().map(ToString::to_string).unwrap_or_default();
         let (service, path) = if service.starts_with('/') {
             (sender, service.to_string())
         } else {
-            (
-                service.to_string(),
-                "/StatusNotifierItem".to_string(),
-            )
+            (service.to_string(), "/StatusNotifierItem".to_string())
         };
         if service.is_empty() {
             return;
         }
         let addr = ItemAddr { service, path };
-        if let Ok(mut items) = self.items.lock() {
-            if !items.contains(&addr) {
-                items.push(addr);
-            }
+        if let Ok(mut items) = self.items.lock()
+            && !items.contains(&addr)
+        {
+            items.push(addr);
         }
     }
 
@@ -250,7 +241,7 @@ fn run_tray(tx: UnboundedSender<Message>) {
 
         // Icon theme lookups can create new icon files in the meantime; periodically
         // clear the negative cache.
-        if second % 30 == 0 {
+        if second.is_multiple_of(30) {
             icon_cache.retain(|_, value| value.is_some());
         }
         second += 1;
@@ -351,8 +342,7 @@ fn fetch_item(
         icon_cache
             .entry(key)
             .or_insert_with_key(|(icon_name, theme_path)| {
-                resolve_icon_file(icon_name, theme_path)
-                    .map(|path| source_from_path(&path))
+                resolve_icon_file(icon_name, theme_path).map(|path| source_from_path(&path))
             })
             .clone()
     });
@@ -386,9 +376,7 @@ fn pixmap_from_props(props: &HashMap<String, OwnedValue>) -> Option<IconSource> 
     let best = pixmaps
         .into_iter()
         .filter(|(width, height, data)| {
-            *width > 0
-                && *height > 0
-                && data.len() >= (*width as usize) * (*height as usize) * 4
+            *width > 0 && *height > 0 && data.len() >= (*width as usize) * (*height as usize) * 4
         })
         .min_by_key(|(width, _, _)| {
             let width = *width as u32;
@@ -404,7 +392,7 @@ fn pixmap_from_props(props: &HashMap<String, OwnedValue>) -> Option<IconSource> 
     let height = height as u32;
     let pixel_count = (width as usize) * (height as usize);
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for pixel in data[..pixel_count * 4].chunks_exact(4) {
+    for pixel in data[..pixel_count * 4].as_chunks::<4>().0 {
         // SNI IconPixmap is ARGB32 in network byte order.
         rgba.extend_from_slice(&[pixel[1], pixel[2], pixel[3], pixel[0]]);
     }
@@ -468,7 +456,14 @@ fn resolve_icon_file(icon_name: &str, theme_path: &str) -> Option<PathBuf> {
         "scalable",
     ];
     let contexts = [
-        "apps", "status", "tray", "panel", "devices", "places", "notifications", "actions",
+        "apps",
+        "status",
+        "tray",
+        "panel",
+        "devices",
+        "places",
+        "notifications",
+        "actions",
     ];
     let extensions = ["png", "svg", "svgz"];
 
@@ -571,20 +566,16 @@ pub fn fetch_menu(service: &str, menu_path: &str) -> Result<Vec<MenuItem>, Strin
         )
         .map_err(|error| error.to_string())?;
     let body = reply.body();
-    let (_revision, (root_id, properties, children)): (
-        u32,
-        (i32, HashMap<String, Value>, Vec<Value>),
-    ) = body.deserialize().map_err(|error| error.to_string())?;
+    type MenuLayout<'a> = (u32, (i32, HashMap<String, Value<'a>>, Vec<Value<'a>>));
+    let (_revision, (root_id, properties, children)): MenuLayout<'_> =
+        body.deserialize().map_err(|error| error.to_string())?;
 
     let mut parsed_properties = MenuProperties::default();
     for (key, value) in &properties {
         apply_menu_property(&mut parsed_properties, key, value);
     }
     let _ = root_id;
-    let children: Vec<MenuItem> = children
-        .iter()
-        .filter_map(parse_menu_node)
-        .collect();
+    let children: Vec<MenuItem> = children.iter().filter_map(parse_menu_node).collect();
     Ok(children)
 }
 
@@ -669,7 +660,7 @@ fn parse_menu_node(value: &Value<'_>) -> Option<MenuItem> {
     let children: Vec<MenuItem> = match unwrap_value(&fields[2]) {
         Value::Array(array) => array
             .iter()
-            .filter_map(|child| parse_menu_node(&child))
+            .filter_map(|child| parse_menu_node(child))
             .collect(),
         _ => Vec::new(),
     };
@@ -753,4 +744,92 @@ pub fn activate(service: String, path: String, click: TrayClick) {
             &(0i32, 0i32),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu_props(entries: &[(&str, Value<'static>)]) -> HashMap<String, Value<'static>> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.try_clone().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn parses_dbusmenu_submenu_and_properties() {
+        let child_props = menu_props(&[
+            ("label", Value::from("_Copy")),
+            ("enabled", Value::from(true)),
+            ("visible", Value::from(true)),
+            ("toggle-state", Value::from(1i32)),
+        ]);
+        let child = Value::new((7i32, child_props, Vec::<Value<'static>>::new()));
+
+        let separator_props = menu_props(&[
+            ("type", Value::from("separator")),
+            ("visible", Value::from(true)),
+        ]);
+        let separator = Value::new((8i32, separator_props, Vec::<Value<'static>>::new()));
+
+        let parent_props = menu_props(&[
+            ("label", Value::from("_File__Name")),
+            ("enabled", Value::from(true)),
+            ("visible", Value::from(true)),
+            ("children-display", Value::from("submenu")),
+        ]);
+        let parent = Value::new((1i32, parent_props, vec![child, separator]));
+
+        let parsed = parse_menu_node(&parent).expect("menu root");
+        assert_eq!(parsed.id, 1);
+        assert_eq!(parsed.label, "File_Name");
+        assert!(parsed.enabled);
+        assert!(parsed.has_submenu);
+        assert_eq!(parsed.children.len(), 2);
+        assert_eq!(parsed.children[0].label, "Copy");
+        assert_eq!(parsed.children[0].toggle_state, Some(1));
+        assert!(parsed.children[1].separator);
+    }
+
+    #[test]
+    fn hidden_and_disabled_menu_items_are_preserved() {
+        let props = menu_props(&[
+            ("label", Value::from("Disabled")),
+            ("enabled", Value::from(false)),
+            ("visible", Value::from(false)),
+        ]);
+        let item = Value::new((3i32, props, Vec::<Value<'static>>::new()));
+        let parsed = parse_menu_node(&item).expect("menu item");
+        assert!(!parsed.enabled);
+        assert!(!parsed.visible);
+    }
+
+    #[test]
+    fn menu_labels_unescape_accelerators() {
+        assert_eq!(clean_menu_label("_Open"), "Open");
+        assert_eq!(clean_menu_label("Save __As"), "Save _As");
+    }
+
+    #[test]
+    fn icon_pixmap_prefers_nearest_16px_and_converts_argb() {
+        let small: Vec<u8> = [0xff, 0x10, 0x20, 0x30].repeat(4);
+        let pixmaps: Vec<(i32, i32, Vec<u8>)> =
+            vec![(2, 2, small), (1, 1, vec![0x80, 0xaa, 0xbb, 0xcc])];
+        let owned: OwnedValue = Value::from(pixmaps).try_into().expect("owned pixmap list");
+        let mut props = HashMap::new();
+        props.insert("IconPixmap".to_string(), owned);
+        let source = pixmap_from_props(&props).expect("pixmap");
+        match source {
+            IconSource::Rgba {
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!((width, height), (2, 2));
+                assert_eq!(&rgba[..4], &[0x10, 0x20, 0x30, 0xff]);
+            }
+            _ => panic!("expected rgba icon"),
+        }
+    }
 }

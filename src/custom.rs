@@ -1,46 +1,88 @@
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
 
 use crate::config::CustomModule;
+use crate::worker::Cancel;
 use crate::{Message, util};
 
-pub fn spawn_workers(tx: UnboundedSender<Message>, modules: &[CustomModule]) {
-    for (index, module) in modules.iter().enumerate() {
-        let tx = tx.clone();
-        let command = module.command.clone();
-        let interval_ms = module.interval_ms;
-        thread::Builder::new()
-            .name(format!("custom-{}", module.name))
-            .spawn(move || {
-                let mut last = String::new();
-                loop {
-                    let output = util::command("sh")
-                        .args(["-c", command.as_str()])
-                        .output();
-                    let text = match output {
-                        Ok(output) if output.status.success() => {
-                            String::from_utf8_lossy(&output.stdout)
-                                .lines()
-                                .map(str::trim)
-                                .find(|line| !line.is_empty())
-                                .unwrap_or("")
-                                .to_string()
-                        }
-                        Ok(_) => String::new(),
-                        Err(error) => {
-                            eprintln!("retushell: custom module `{command}` failed: {error}");
-                            String::new()
-                        }
-                    };
-                    if text != last {
-                        let _ = tx.unbounded_send(Message::Custom(index, text.clone()));
-                        last = text;
-                    }
-                    thread::sleep(Duration::from_millis(interval_ms));
+const CUSTOM_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const CUSTOM_STDOUT_LIMIT: usize = 64 * 1024;
+const CUSTOM_LINE_CHAR_LIMIT: usize = 1024;
+
+pub fn spawn_workers(
+    tx: UnboundedSender<Message>,
+    modules: &[CustomModule],
+    generation: usize,
+    cancel: Cancel,
+) -> Vec<JoinHandle<()>> {
+    modules
+        .iter()
+        .enumerate()
+        .filter_map(|(index, module)| {
+            let tx = tx.clone();
+            let command = module.command.clone();
+            let interval_ms = module.interval_ms;
+            let cancel = cancel.clone();
+            let name = module.name.clone();
+            thread::Builder::new()
+                .name(format!("custom-{name}"))
+                .spawn(move || run_worker(tx, cancel, generation, index, command, interval_ms))
+                .ok()
+        })
+        .collect()
+}
+
+fn run_worker(
+    tx: UnboundedSender<Message>,
+    cancel: Cancel,
+    generation: usize,
+    index: usize,
+    command: String,
+    interval_ms: u64,
+) {
+    let mut last = String::new();
+    let mut last_error: Option<String> = None;
+    loop {
+        if cancel.is_cancelled() || tx.is_closed() {
+            break;
+        }
+        let text = match util::run_sh_capture(&command, CUSTOM_COMMAND_TIMEOUT, CUSTOM_STDOUT_LIMIT)
+        {
+            Ok(output) if output.success => {
+                last_error = None;
+                output
+                    .stdout
+                    .split(|byte| *byte == b'\n')
+                    .map(|line| String::from_utf8_lossy(line).trim().to_string())
+                    .find(|line| !line.is_empty())
+                    .map(|line| line.chars().take(CUSTOM_LINE_CHAR_LIMIT).collect())
+                    .unwrap_or_default()
+            }
+            Ok(_) => {
+                let message = "command exited with a non-zero status".to_string();
+                if last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("retushell: custom module `{command}`: {message}");
+                    last_error = Some(message);
                 }
-            })
-            .ok();
+                String::new()
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("retushell: custom module `{command}` failed: {message}");
+                    last_error = Some(message);
+                }
+                String::new()
+            }
+        };
+        if text != last {
+            let _ = tx.unbounded_send(Message::Custom(generation, index, text.clone()));
+            last = text;
+        }
+        if cancel.wait(Duration::from_millis(interval_ms)) {
+            break;
+        }
     }
 }
