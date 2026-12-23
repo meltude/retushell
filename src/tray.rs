@@ -51,43 +51,12 @@ struct ItemAddr {
     path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IconSource {
-    Rgba {
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-    },
-    ImagePath(String),
-    SvgPath(String),
-}
-
-impl IconSource {
-    fn to_icon(&self) -> TrayIcon {
-        match self {
-            IconSource::Rgba {
-                width,
-                height,
-                rgba,
-            } => TrayIcon::Image(iced::widget::image::Handle::from_rgba(
-                *width,
-                *height,
-                rgba.clone(),
-            )),
-            IconSource::ImagePath(path) => {
-                TrayIcon::Image(iced::widget::image::Handle::from_path(path))
-            }
-            IconSource::SvgPath(path) => TrayIcon::Svg(iced::widget::svg::Handle::from_path(path)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct RawItem {
     addr: ItemAddr,
     id: String,
     title: String,
-    icon: Option<IconSource>,
+    icon: Option<TrayIcon>,
     menu: Option<String>,
 }
 
@@ -159,7 +128,7 @@ fn run_tray(tx: UnboundedSender<Message>) {
     let mut connection: Option<Connection> = None;
     let mut cache: HashMap<ItemAddr, RawItem> = HashMap::new();
     let mut last_items: Vec<TrayItem> = Vec::new();
-    let mut icon_cache: HashMap<(String, String), Option<IconSource>> = HashMap::new();
+    let mut icon_cache: HashMap<(String, String), Option<TrayIcon>> = HashMap::new();
     let mut second: u64 = 0;
 
     loop {
@@ -230,7 +199,7 @@ fn run_tray(tx: UnboundedSender<Message>) {
                 title: raw.title.clone(),
                 service: raw.addr.service.clone(),
                 path: raw.addr.path.clone(),
-                icon: raw.icon.as_ref().map(IconSource::to_icon),
+                icon: raw.icon.clone(),
                 menu: raw.menu.clone(),
             })
             .collect();
@@ -312,7 +281,7 @@ fn dbus_name_has_owner(conn: &Connection, name: &str) -> Option<bool> {
 fn fetch_item(
     conn: &Connection,
     addr: &ItemAddr,
-    icon_cache: &mut HashMap<(String, String), Option<IconSource>>,
+    icon_cache: &mut HashMap<(String, String), Option<TrayIcon>>,
 ) -> zbus::Result<RawItem> {
     let reply = conn.call_method(
         Some(addr.service.as_str()),
@@ -342,7 +311,7 @@ fn fetch_item(
         icon_cache
             .entry(key)
             .or_insert_with_key(|(icon_name, theme_path)| {
-                resolve_icon_file(icon_name, theme_path).map(|path| source_from_path(&path))
+                resolve_icon_file(icon_name, theme_path).and_then(|path| source_from_path(&path))
             })
             .clone()
     });
@@ -370,7 +339,14 @@ fn prop_object_path(value: &OwnedValue) -> Option<String> {
 
 type Pixmap = (i32, i32, Vec<u8>);
 
-fn pixmap_from_props(props: &HashMap<String, OwnedValue>) -> Option<IconSource> {
+fn pixmap_from_props(props: &HashMap<String, OwnedValue>) -> Option<TrayIcon> {
+    let (width, height, rgba) = pixmap_rgba_from_props(props)?;
+    Some(TrayIcon::Image(iced::widget::image::Handle::from_rgba(
+        width, height, rgba,
+    )))
+}
+
+fn pixmap_rgba_from_props(props: &HashMap<String, OwnedValue>) -> Option<(u32, u32, Vec<u8>)> {
     let value = props.get("IconPixmap")?.try_clone().ok()?;
     let pixmaps: Vec<Pixmap> = Vec::try_from(value).ok()?;
     let best = pixmaps
@@ -396,20 +372,33 @@ fn pixmap_from_props(props: &HashMap<String, OwnedValue>) -> Option<IconSource> 
         // SNI IconPixmap is ARGB32 in network byte order.
         rgba.extend_from_slice(&[pixel[1], pixel[2], pixel[3], pixel[0]]);
     }
-    Some(IconSource::Rgba {
-        width,
-        height,
-        rgba,
-    })
+    Some((width, height, rgba))
 }
 
-fn source_from_path(path: &Path) -> IconSource {
-    let path = path.to_string_lossy().into_owned();
-    if path.to_ascii_lowercase().ends_with(".svg") || path.to_ascii_lowercase().ends_with(".svgz") {
-        IconSource::SvgPath(path)
-    } else {
-        IconSource::ImagePath(path)
+fn source_from_path(path: &Path) -> Option<TrayIcon> {
+    let path_string = path.to_string_lossy().into_owned();
+    if path_string.to_ascii_lowercase().ends_with(".svg")
+        || path_string.to_ascii_lowercase().ends_with(".svgz")
+    {
+        return Some(TrayIcon::Svg(iced::widget::svg::Handle::from_path(
+            path_string,
+        )));
     }
+
+    // Decode raster icons ourselves. iced_tiny_skia 0.14 panics if a lazily
+    // loaded path image fails once and is then rendered again, so only hand it
+    // fully validated RGBA data. Icons are cached as ready TrayIcons so their
+    // handles keep stable ids across polling ticks.
+    let decoded = ::image::open(path).ok()?.into_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(TrayIcon::Image(iced::widget::image::Handle::from_rgba(
+        width,
+        height,
+        decoded.into_raw(),
+    )))
 }
 
 fn icon_roots(theme_path: &str) -> Vec<PathBuf> {
@@ -819,17 +808,17 @@ mod tests {
         let owned: OwnedValue = Value::from(pixmaps).try_into().expect("owned pixmap list");
         let mut props = HashMap::new();
         props.insert("IconPixmap".to_string(), owned);
-        let source = pixmap_from_props(&props).expect("pixmap");
-        match source {
-            IconSource::Rgba {
-                width,
-                height,
-                rgba,
-            } => {
-                assert_eq!((width, height), (2, 2));
-                assert_eq!(&rgba[..4], &[0x10, 0x20, 0x30, 0xff]);
-            }
-            _ => panic!("expected rgba icon"),
-        }
+        let (width, height, rgba) = pixmap_rgba_from_props(&props).expect("pixmap");
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(&rgba[..4], &[0x10, 0x20, 0x30, 0xff]);
+    }
+
+    #[test]
+    fn invalid_raster_icon_is_rejected_before_rendering() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/art image.png");
+        assert!(source_from_path(&path).is_none());
+
+        let valid = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/valid.png");
+        assert!(matches!(source_from_path(&valid), Some(TrayIcon::Image(_))));
     }
 }

@@ -330,6 +330,8 @@ struct App {
     network: system::NetworkInfo,
     mpris: Option<mpris::MprisInfo>,
     mpris_players: Vec<mpris::MprisInfo>,
+    mpris_art: Option<(String, image::Handle)>,
+    mpris_art_url: Option<String>,
     mpris_selected: Arc<Mutex<Option<String>>>,
     custom_outputs: Vec<String>,
     custom_generation: usize,
@@ -467,6 +469,8 @@ impl App {
             network: system::NetworkInfo::default(),
             mpris: None,
             mpris_players: Vec::new(),
+            mpris_art: None,
+            mpris_art_url: None,
             mpris_selected,
             custom_outputs: vec![String::new(); custom_count],
             custom_generation,
@@ -539,6 +543,7 @@ impl App {
             Message::Mpris { current, players } => {
                 self.mpris = current;
                 self.mpris_players = players;
+                self.update_mpris_art();
                 self.render_toggle = !self.render_toggle;
             }
             Message::Custom(generation, index, text) => {
@@ -788,6 +793,7 @@ impl App {
                     .cloned()
                 {
                     self.mpris = Some(player);
+                    self.update_mpris_art();
                 }
                 self.render_toggle = !self.render_toggle;
             }
@@ -1258,6 +1264,15 @@ impl App {
         ])
     }
 
+    fn update_mpris_art(&mut self) {
+        let art_url = self.mpris.as_ref().and_then(|info| info.art_url.clone());
+        if self.mpris_art_url == art_url {
+            return;
+        }
+        self.mpris_art_url = art_url.clone();
+        self.mpris_art = art_url.and_then(|url| load_art_handle(&url).map(|handle| (url, handle)));
+    }
+
     fn mpris_popup_size(&self) -> (u32, u32) {
         let font_size = self.config.font.size;
         let mpris = self.config.mpris;
@@ -1279,14 +1294,7 @@ impl App {
             if !mpris.show_controls {
                 height = height.saturating_sub(control_height + 10);
             }
-            if mpris.show_art
-                && self
-                    .mpris
-                    .as_ref()
-                    .and_then(|info| info.art_url.as_deref())
-                    .and_then(art_url_to_path)
-                    .is_some()
-            {
+            if mpris.show_art && self.mpris_art.is_some() {
                 height += mpris.art_size.saturating_sub(3 * line_height);
             }
             if mpris.show_player_picker && self.mpris_players.len() > 1 {
@@ -2158,16 +2166,19 @@ impl App {
                 if mpris_config.show_album {
                     track_info = track_info.push(self.label_color(album_text, border));
                 }
-                let art_path = if mpris_config.show_art {
-                    info.art_url.as_deref().and_then(art_url_to_path)
+                let art_handle = if mpris_config.show_art {
+                    self.mpris_art
+                        .as_ref()
+                        .filter(|(url, _)| info.art_url.as_deref() == Some(url.as_str()))
+                        .map(|(_, handle)| handle.clone())
                 } else {
                     None
                 };
-                let track_info: Element<'_, Message> = match art_path {
-                    Some(path) => {
+                let track_info: Element<'_, Message> = match art_handle {
+                    Some(handle) => {
                         let art_size = Length::Fixed(mpris_config.art_size as f32);
                         row![
-                            image(image::Handle::from_path(path))
+                            image(handle)
                                 .width(art_size)
                                 .height(art_size)
                                 .content_fit(ContentFit::Contain),
@@ -2663,6 +2674,20 @@ fn calendar_cells(year: i32, month: u32) -> Vec<Option<u32>> {
     cells
 }
 
+fn load_art_handle(url: &str) -> Option<image::Handle> {
+    let path = art_url_to_path(url)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() > 20 * 1024 * 1024 {
+        return None;
+    }
+    let decoded = ::image::open(&path).ok()?.into_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    Some(image::Handle::from_rgba(width, height, decoded.into_raw()))
+}
+
 fn art_url_to_path(url: &str) -> Option<PathBuf> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return None;
@@ -2837,9 +2862,28 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/art image.png");
         assert!(path.is_file());
         let url = format!("file://{}", path.to_string_lossy().replace(' ', "%20"));
-        assert_eq!(art_url_to_path(&url), Some(path));
+        assert_eq!(art_url_to_path(&url), Some(path.clone()));
         assert_eq!(art_url_to_path("https://example.com/art.png"), None);
         assert_eq!(art_url_to_path("file:///definitely/not/here.png"), None);
+        // Invalid image data must be rejected before reaching iced's raster
+        // cache, whose failed-load path panics on the next frame.
+        assert!(load_art_handle(&url).is_none());
+
+        let valid = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/valid.png");
+        let valid_url = format!("file://{}", valid.to_string_lossy());
+        let handle = load_art_handle(&valid_url).expect("valid png decodes to rgba");
+        match handle {
+            image::Handle::Rgba {
+                width,
+                height,
+                pixels,
+                ..
+            } => {
+                assert_eq!((width, height), (1, 1));
+                assert_eq!(pixels.len(), 4);
+            }
+            _ => panic!("art must be decoded to an rgba handle"),
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ license = "MIT"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 csscolorparser = "0.9"
 futures = "0.3"
+image = "0.25"
 libc = "0.2"
 iced = { version = "0.14", default-features = false, features = [
     "tiny-skia",
